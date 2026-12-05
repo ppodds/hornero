@@ -574,6 +574,8 @@ fn api_reference_covers_the_facade_and_macros() {
             "controllers",
             "exports",
             "middlewares",
+            "layers",
+            "extend",
             "global",
             "value",
             "factory",

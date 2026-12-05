@@ -244,7 +244,7 @@ impl Module for WebModule {
 }
 ```
 
-掛在 `/` 的 router 可以帶自己的 fallback，例如單頁應用（SPA）：controller 路由照常運作，其餘路徑交給前端的 `index.html`。只有沒被任何 fallback 接手的請求，才會得到 hornero 的 problem+json 404。
+掛在 `/` 的 router 可以帶自己的 fallback，例如單頁應用（SPA）：controller 路由照常運作，其餘路徑交給前端的 `index.html`。只有沒被任何 fallback 接手的請求，才會得到 hornero 的 404（應用的錯誤格式，預設 problem+json）。
 
 這個 fallback 和 404 一樣只經過全域 middleware 與 layer，不經過模組的 `m.middleware` / `m.layer`（它們只包住模組的路由；掛在其他前綴的 router，例如上面的 `/assets`，自己的 fallback 也算模組的路由）。fallback 需要的 layer（例如快取 header 或驗證）請直接加在掛進去的 `Router` 上，或改用全域 middleware：模組的驗證 middleware 擋不到它。
 
@@ -332,7 +332,7 @@ handler 要回傳 `HttpError` 並用 `?`。直接回傳 `Result<_, MultipartErro
 整個 body 的上限是 axum 的 `DefaultBodyLimit`，預設 2 MiB，所有讀取 body 的 extractor 共用。超過時，讀取的那一刻才回 413，所以沒讀到上限的 handler 不受影響。
 
 - 整個應用：`Hornero::new(AppModule).layer(DefaultBodyLimit::max(20 * 1024 * 1024))`。
-- 只有上傳的路由：把它們放進自己的模組，在手寫的 `define` 裡用 `m.layer(..)`（`#[module]` 沒有設定 layer 的選項）。
+- 只有上傳的路由：把它們放進自己的模組，用 `#[module(layers = [DefaultBodyLimit::max(..)])]`（手寫 `define` 時是 `m.layer(..)`）。
 - 單一檔案的上限：用 `field.chunk()` 邊讀邊算。
 
 ```rust

@@ -126,6 +126,9 @@ pub mod adr {
     pub mod route_pipeline {
         #![doc = include_str!(concat!(env!("OUT_DIR"), "/adr/0008-route-pipeline.md"))]
     }
+    pub mod injectable_error_renderer {
+        #![doc = include_str!(concat!(env!("OUT_DIR"), "/adr/0009-injectable-error-renderer.md"))]
+    }
 }
 
 /// The repository root `README.md`: only its code blocks matter, so that the sample on the

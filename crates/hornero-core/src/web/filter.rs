@@ -8,10 +8,11 @@ use crate::util::BoxFuture;
 /// Turns one domain error type into an [`HttpError`], Nest's `@Catch(TodoError)`.
 ///
 /// A domain error enters the pipeline through `?` (or `HttpError::from`) in a guard, an
-/// interceptor, an extractor or the handler. The most specific filter for its type maps it:
-/// handler, then controller, then global filters, each level in registration order. When none
-/// does, it stays a 500 whose source is the original error. An `HttpError` built with a status
-/// (`HttpError::not_found`, say) is already an answer, and no filter sees it.
+/// interceptor, an extractor or the handler. The most specific filter for its type (a
+/// `Box<TodoError>` is a `TodoError` here) maps it: handler, then controller, then global
+/// filters, each level in registration order. When none does, it stays a 500 whose source is the
+/// original error. An `HttpError` built with a status (`HttpError::not_found`, say) is already an
+/// answer, and no filter sees it.
 ///
 /// ```ignore
 /// impl ExceptionFilter for TodoErrorFilter {
@@ -56,7 +57,7 @@ impl<F: ExceptionFilter> ErasedFilter for F {
         err: &'a (dyn Error + Send + Sync + 'static),
         ctx: &'a RouteContext,
     ) -> Option<BoxFuture<'a, HttpError>> {
-        let err = err.downcast_ref::<F::Error>()?;
+        let err = crate::error::unboxed::<F::Error>(err)?;
         Some(Box::pin(ExceptionFilter::catch(self, err, ctx)))
     }
 }

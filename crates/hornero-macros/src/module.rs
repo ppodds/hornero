@@ -99,14 +99,32 @@ struct ModuleArgs {
     controllers: Vec<Type>,
     exports: Vec<Export>,
     middlewares: Vec<Type>,
+    /// Tower layers, each passed to `ModuleDef::layer`.
+    layers: Vec<Expr>,
+    /// A `fn(&mut ModuleDef)` called last, for every builder call the options do not cover.
+    extend: Option<Expr>,
 }
 
 impl Parse for ModuleArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut args = ModuleArgs::default();
+        // An option given twice would replace the first silently: a lost layer goes unnoticed.
+        let mut seen = Vec::new();
         while !input.is_empty() {
             let key: Ident = input.parse()?;
-            match key.to_string().as_str() {
+            let name = key.to_string();
+            if seen.contains(&name) {
+                let message = match name.as_str() {
+                    "extend" => {
+                        "`extend` is given twice; call the other function from the first".to_owned()
+                    }
+                    "global" => "`global` is given twice".to_owned(),
+                    _ => format!("`{name}` is given twice; list every item in one `{name} = [..]`"),
+                };
+                return Err(syn::Error::new_spanned(key, message));
+            }
+            seen.push(name.clone());
+            match name.as_str() {
                 "global" => args.global = true,
                 "imports" => {
                     input.parse::<Token![=]>()?;
@@ -128,10 +146,18 @@ impl Parse for ModuleArgs {
                     input.parse::<Token![=]>()?;
                     args.middlewares = parse_bracketed(input)?;
                 }
+                "layers" => {
+                    input.parse::<Token![=]>()?;
+                    args.layers = parse_bracketed(input)?;
+                }
+                "extend" => {
+                    input.parse::<Token![=]>()?;
+                    args.extend = Some(input.parse()?);
+                }
                 _ => {
                     return Err(syn::Error::new_spanned(
                         key,
-                        "unknown module option; expected `imports`, `providers`, `controllers`, `exports`, `middlewares` or `global`",
+                        "unknown module option; expected `imports`, `providers`, `controllers`, `exports`, `middlewares`, `layers`, `extend` or `global`",
                     ));
                 }
             }
@@ -161,6 +187,14 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
         .middlewares
         .iter()
         .map(|middleware| quote!(m.middleware::<#middleware>();));
+    let layers = args.layers.iter().map(|layer| quote!(m.layer(#layer);));
+    // Coerced to a function pointer first, so a wrong signature is reported on the option.
+    let extend = args.extend.as_ref().map(|extend| {
+        quote! {
+            let __extend: fn(&mut ::hornero::ModuleDef) = #extend;
+            __extend(m);
+        }
+    });
     let exports = args.exports.iter().map(|export| match export {
         Export::Provider(ty) => match qualified_args(ty) {
             Some((ty, qualifier)) => quote!(m.export_qualified::<#ty, #qualifier>();),
@@ -181,7 +215,9 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
                 #(#providers)*
                 #(#controllers)*
                 #(#middlewares)*
+                #(#layers)*
                 #(#exports)*
+                #extend
             }
         }
     })

@@ -83,10 +83,81 @@ impl HttpError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 
-    /// Wraps an arbitrary error as a 500, keeping it as the (private) source. Unlike `?`, this is
-    /// the answer: exception filters do not see it.
+    /// Wraps an arbitrary error as a 500, keeping it as the (private) source. Unlike `?` and
+    /// [`raise`](Self::raise), this is the answer: exception filters do not see it.
     pub fn from_boxed(source: BoxError) -> Self {
         Self::internal("internal server error").with_source(source)
+    }
+
+    /// Raises `err` as `?` does, for errors `?` cannot convert: a [`BoxError`], or anything else
+    /// that converts into one. Write `.map_err(HttpError::raise)?`.
+    ///
+    /// The exception filter for the type inside the box maps it, a typed `Box<TodoError>`'s too;
+    /// without one it stays a 500 whose source is the original error. An axum rejection inside
+    /// the box keeps its status and is an answer, as with `?`. Unlike
+    /// [`from_boxed`](Self::from_boxed), which answers with a 500 right away, filters see the
+    /// error.
+    ///
+    /// An `anyhow::Error` converts too, but anyhow boxes its own wrapper rather than the error
+    /// inside, so no filter matches it: downcast it first (`err.downcast::<TodoError>()`) and
+    /// raise the typed error for a filter to map it.
+    pub fn raise<E: Into<BoxError>>(err: E) -> Self {
+        // The box hides the type inside it, so the log names it generically.
+        let raised = if std::any::type_name::<E>() == std::any::type_name::<BoxError>() {
+            "boxed error"
+        } else {
+            std::any::type_name::<E>()
+        };
+        Self::raised(err.into(), raised)
+    }
+
+    /// A raised error: an axum rejection keeps its status as an answer; anything else is a 500
+    /// for the filter of its type to map.
+    fn raised(err: BoxError, raised: &'static str) -> Self {
+        if let Some(answer) = Self::axum_rejection(err.as_ref()) {
+            return answer.with_source(err);
+        }
+        let mut this = Self::internal("internal server error").with_source(err);
+        this.raised = Some(raised);
+        this
+    }
+
+    /// Reads a rejection that an axum extractor turned into a response: the `HttpError` it
+    /// carries (a `Rejection = HttpError` extractor, or one that renders through `HttpError`),
+    /// with the headers and status the response added around it; otherwise a new error with the
+    /// response's status, body text and headers. A response that is neither 4xx nor 5xx (a
+    /// redirect to a login page, say) is not an error and comes back as `Err`, to send as is.
+    ///
+    /// This is how hornero reads the rejections of handler parameters. An extractor that wraps
+    /// another one, as `hornero-validation`'s `Valid` does, uses it to treat the inner rejection
+    /// the same way.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the response is the caller's to send, as with axum's own `Result<_, Response>`"
+    )]
+    pub async fn from_rejection(mut response: Response) -> Result<HttpError, Response> {
+        if let Some(err) = HttpError::take_from(&mut response) {
+            return Ok(err);
+        }
+        let status = response.status();
+        if !(status.is_client_error() || status.is_server_error()) {
+            return Err(response);
+        }
+        let (parts, body) = response.into_parts();
+        // An encoded body (gzip, say) is not text.
+        let text = if parts.headers.contains_key(header::CONTENT_ENCODING) {
+            None
+        } else {
+            axum::body::to_bytes(body, 64 * 1024).await.ok()
+        };
+        let message = match text {
+            Some(bytes) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).into_owned(),
+            _ => status
+                .canonical_reason()
+                .unwrap_or("invalid request")
+                .to_owned(),
+        };
+        Ok(HttpError::new(status, message).with_response_headers(parts.headers))
     }
 
     /// Structured details rendered under `errors` (validation failures, for example).
@@ -142,9 +213,10 @@ impl HttpError {
     }
 
     /// The underlying cause as an `E`, when it is one: the error `?` converted, or the one passed
-    /// to [`from_boxed`](Self::from_boxed) or [`with_source`](Self::with_source).
+    /// to [`from_boxed`](Self::from_boxed) or [`with_source`](Self::with_source). A `Box<E>` (an
+    /// error a service boxes to keep its `Result` small) is an `E` here, as for exception filters.
     pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
-        self.source.as_deref()?.downcast_ref::<E>()
+        unboxed(self.source.as_deref()?)
     }
 
     /// Whether the underlying cause is an `E`; see [`downcast_ref`](Self::downcast_ref).
@@ -155,8 +227,9 @@ impl HttpError {
     /// The error `response` was rendered from, if any.
     ///
     /// For [`Middleware`](crate::Middleware), which wraps routes and only sees their responses:
-    /// every error a route answers with is here, after filters mapped it. An
-    /// [`Interceptor`](crate::Interceptor) receives the error itself from `next.handle`.
+    /// every error hornero answers with is here (a route's, after filters mapped it, and the 404,
+    /// 405, panic and shutdown answers no route gives). An [`Interceptor`](crate::Interceptor)
+    /// receives the error itself from `next.handle`.
     pub fn in_response(response: &Response) -> Option<&HttpError> {
         let ErrorExtension(err) = response.extensions().get::<ErrorExtension>()?;
         Some(err)
@@ -249,12 +322,30 @@ impl HttpError {
 
 /// What to do about a raised error of the type `raised` that no filter mapped.
 fn unhandled_hint(raised: &str) -> &'static str {
-    // With hornero's feature on, these are answers and never raised: only axum's feature is on.
-    if raised.starts_with("axum::extract::multipart::") {
-        "enable hornero's `multipart` feature for axum's multipart errors to keep their status"
-    } else {
-        "add an ExceptionFilter for it to choose the status"
+    match raised {
+        // With hornero's feature on, these are answers and never raised: only axum's is on.
+        raised if raised.starts_with("axum::extract::multipart::") => {
+            "enable hornero's `multipart` feature for axum's multipart errors to keep their status"
+        }
+        // `raise` boxes anyhow's wrapper, not the error inside it.
+        "anyhow::Error" => {
+            "anyhow hides the error's type from filters; downcast it (`err.downcast::<E>()`) and raise the typed error for an ExceptionFilter to choose the status"
+        }
+        // Boxed into std's private string error type, which no filter can name.
+        "&str" | "alloc::string::String" => {
+            "a message has no type for a filter to match; raise a typed error, or answer with `HttpError::internal`"
+        }
+        _ => "add an ExceptionFilter for it to choose the status",
     }
+}
+
+/// `err` as an `E`, or the `E` in a `Box<E>`: `?` and `raise` box a `Box<E>` again rather than
+/// unwrap it, so a filter for `E` would not find it otherwise.
+pub(crate) fn unboxed<'a, E: std::error::Error + 'static>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a E> {
+    err.downcast_ref::<E>()
+        .or_else(|| err.downcast_ref::<Box<E>>().map(|boxed| &**boxed))
 }
 
 /// `err` and each of its causes, separated by `: `.
@@ -272,15 +363,11 @@ fn source_chain(err: &(dyn std::error::Error + Send + Sync + 'static)) -> String
 /// What `?` does: carries `err` to the exception filter for its type, as a 500 until one maps it.
 /// axum's own rejections are answers instead, with their status, as when axum extracts them from
 /// a handler parameter: no filter sees them either way. So are the errors of reading a
-/// `Multipart` body, with the `multipart` feature.
+/// `Multipart` body, with the `multipart` feature. [`HttpError::raise`] does the same for errors
+/// that are not an `E` here, such as a [`BoxError`].
 impl<E: std::error::Error + Send + Sync + 'static> From<E> for HttpError {
     fn from(err: E) -> Self {
-        if let Some(answer) = Self::axum_rejection(&err) {
-            return answer.with_source(err);
-        }
-        let mut this = Self::internal("internal server error").with_source(err);
-        this.raised = Some(std::any::type_name::<E>());
-        this
+        Self::raised(Box::new(err), std::any::type_name::<E>())
     }
 }
 
@@ -291,12 +378,11 @@ impl HttpError {
     /// `multipart` feature, the errors of reading a `Multipart` body (400, or 413 past the body
     /// limit). The types of axum's other optional features (`ws`) are not visible here: a filter
     /// maps them.
-    fn axum_rejection<E: 'static>(err: &E) -> Option<Self> {
+    fn axum_rejection(err: &(dyn std::error::Error + 'static)) -> Option<Self> {
         use axum::extract::rejection::*;
         macro_rules! known {
             ($($ty:ty),* $(,)?) => {
-                let any = err as &dyn std::any::Any;
-                $(if let Some(rejection) = any.downcast_ref::<$ty>() {
+                $(if let Some(rejection) = unboxed::<$ty>(err) {
                     return Some(Self::new(rejection.status(), rejection.body_text()));
                 })*
             };
@@ -440,6 +526,15 @@ pub enum Problem {
         /// The module registering it.
         module: String,
     },
+    /// One list of enhancers names the same enhancer twice, so it would run twice: the global
+    /// guards registered on `Hornero`, a controller's or a handler's guards, a module's
+    /// middlewares, or the `AppGuard<G>` tokens of one module, say.
+    DuplicateEnhancer {
+        /// The enhancer, or the token that registers it (`AppGuard<AuthGuard>`).
+        enhancer: String,
+        /// The list, such as `the guards of TodoController::find`.
+        list: String,
+    },
     /// Providers depend on each other in a cycle.
     CircularDependency {
         /// The cycle, starting and ending at the same provider.
@@ -495,12 +590,14 @@ pub enum Problem {
         provider: String,
     },
     /// A provider registration that is itself malformed, such as `with_hooks::<T>()` on a provider
-    /// of another type.
+    /// of another type, or a transient value.
     InvalidProvider {
         /// The provider, with its module.
         provider: String,
         /// What is wrong with it.
         reason: String,
+        /// How to fix it.
+        hint: String,
     },
     /// A route axum cannot serve: `:param` path syntax, an unsupported method, or a path axum rejects.
     InvalidRoute {
@@ -557,6 +654,7 @@ impl Problem {
             Problem::AmbiguousDependency { .. } => "ambiguous dependency",
             Problem::AmbiguousReexport { .. } => "ambiguous re-export",
             Problem::DuplicateProvider { .. } => "duplicate provider",
+            Problem::DuplicateEnhancer { .. } => "duplicate enhancer",
             Problem::CircularDependency { .. } => "circular dependency",
             Problem::CircularImport { .. } => "circular module import",
             Problem::InvalidExport { .. } | Problem::InvalidModuleExport { .. } => "invalid export",
@@ -624,6 +722,16 @@ impl Problem {
                 writeln!(
                     f,
                     "{INDENT}hint: register each instance under its own qualifier (`.qualified::<Q>()`), or use a newtype."
+                )
+            }
+            Problem::DuplicateEnhancer { enhancer, list } => {
+                writeln!(
+                    f,
+                    "{INDENT}`{enhancer}` is listed more than once in {list}."
+                )?;
+                writeln!(
+                    f,
+                    "{INDENT}hint: list it once; a repeated guard, interceptor or middleware would run twice for each request, and a repeated filter would never be reached. Lists at different levels, such as a controller's guards and a handler's, may name the same enhancer."
                 )
             }
             Problem::CircularDependency { path } => {
@@ -702,12 +810,13 @@ impl Problem {
                     "{INDENT}an override was registered for `{provider}`, but no module provides or uses it."
                 )
             }
-            Problem::InvalidProvider { provider, reason } => {
+            Problem::InvalidProvider {
+                provider,
+                reason,
+                hint,
+            } => {
                 writeln!(f, "{INDENT}{provider} is registered incorrectly: {reason}.")?;
-                writeln!(
-                    f,
-                    "{INDENT}hint: `with_hooks::<T>()` takes the type the provider produces; check the type parameter."
-                )
+                writeln!(f, "{INDENT}hint: {hint}")
             }
             Problem::InvalidRoute { handler, reason } => writeln!(f, "{INDENT}{handler} {reason}."),
             Problem::DuplicateRoute {
@@ -795,6 +904,14 @@ impl std::error::Error for ShutdownError {}
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_unhandled_hint_names_what_no_filter_can_match() {
+        assert!(unhandled_hint("anyhow::Error").contains("downcast"));
+        assert!(unhandled_hint(std::any::type_name::<&str>()).contains("typed error"));
+        assert!(unhandled_hint(std::any::type_name::<String>()).contains("typed error"));
+        assert!(unhandled_hint("my_app::TodoError").contains("add an ExceptionFilter"));
+    }
+
     #[derive(Debug)]
     struct DiskFull;
 
@@ -815,6 +932,40 @@ mod tests {
         assert!(!err.is::<std::io::Error>());
         assert_eq!(err.source().unwrap().to_string(), "disk full on /var");
         assert!(!err.to_problem().to_string().contains("/var"));
+    }
+
+    #[test]
+    fn raised_boxes_are_domain_errors_of_the_type_inside() {
+        let boxed: BoxError = Box::new(DiskFull);
+        let err = HttpError::raise(boxed);
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err.is_raised());
+        assert_eq!(err.raised, Some("boxed error"));
+        assert!(err.is::<DiskFull>());
+
+        // Anything else that converts into a box keeps its type name.
+        assert_eq!(
+            HttpError::raise(DiskFull).raised,
+            HttpError::from(DiskFull).raised
+        );
+
+        // `from_boxed` is the answer instead.
+        assert!(!HttpError::from_boxed(Box::new(DiskFull)).is_raised());
+    }
+
+    #[test]
+    fn a_typed_box_is_the_error_inside_it() {
+        // `?` and `raise` box a `Box<DiskFull>` again; it still reads as a `DiskFull`.
+        let err = HttpError::from(Box::new(DiskFull));
+        assert!(err.is_raised());
+        assert!(err.is::<DiskFull>());
+        assert!(HttpError::raise(Box::new(DiskFull)).is::<DiskFull>());
+
+        // So does an axum rejection in a typed box: it keeps its status.
+        let rejection = Box::new(axum::extract::rejection::MissingJsonContentType::default());
+        let err = HttpError::raise(rejection);
+        assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!err.is_raised());
     }
 
     #[test]

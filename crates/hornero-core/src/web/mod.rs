@@ -9,5 +9,6 @@ pub(crate) mod handler;
 pub(crate) mod interceptor;
 pub(crate) mod middleware;
 pub(crate) mod pipeline;
+pub(crate) mod renderer;
 pub(crate) mod route;
 pub(crate) mod routes;

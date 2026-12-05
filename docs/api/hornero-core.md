@@ -9,7 +9,7 @@
 | [應用程式](#應用程式) | `Hornero`、`App` |
 | [模組](#模組) | `Module`、`ModuleDef`、`Provide`、`Identity`、`ModuleKey` |
 | [Provider](#provider) | `Injectable`、`Scope`、`hooks`、`LifecycleFn`、`ProviderDef`、`FactoryFn`、`bind!`、`Key`、`Dependency`、`Qualified`、`Resolver` |
-| [HTTP](#http) | `Controller`、`ControllerAttrs`、`ControllerDef`、`RouteDef`、`RouteHandler`、`Extractor`、`Extracted`、`Guard`、`GuardContext`、`Interceptor`、`CallHandler`、`ExceptionFilter`、`ErrorRenderer`、`AppGuard`、`AppInterceptor`、`AppFilter`、`Middleware`、`RouteContext`、`Metadata`、`Routes`、`RouteInfo`、`EnhancerInfo` |
+| [HTTP](#http) | `Controller`、`ControllerAttrs`、`ControllerDef`、`RouteDef`、`RouteHandler`、`Extractor`、`Extracted`、`Guard`、`GuardContext`、`Interceptor`、`CallHandler`、`ExceptionFilter`、`ErrorRenderer`、`ProblemJson`、`AppGuard`、`AppInterceptor`、`AppFilter`、`AppMiddleware`、`Middleware`、`RouteContext`、`Metadata`、`Routes`、`RouteInfo`、`EnhancerInfo` |
 | [錯誤](#錯誤) | `HttpError`、`BootError`、`ShutdownError`、`Problem` |
 | [生命週期](#生命週期) | `Lifecycle`、`Hook`、`Shutdown` |
 | [工具型別](#工具型別) | `BoxError`、`BoxFuture` |
@@ -31,11 +31,11 @@ pub struct Hornero { /* ... */ }
 | `fn new(root: impl Module) -> Hornero` | 以根模組建立 builder |
 | `fn global_prefix(self, prefix: impl Into<String>) -> Self` | 所有 controller 路由與 mount 的路徑前綴，例如 `/api` |
 | `fn shutdown_timeout(self, timeout: Duration) -> Self` | `serve`（與 `listen`）在關機開始後等待進行中 request 的上限，預設 10 秒；逾時或收到第二次 SIGINT/SIGTERM 就取消仍在執行的 request（client 收到 503，或串流 body 被切斷），仍會執行關閉 hook。`Duration::MAX` 表示無限等待 |
-| `fn guard<G: Guard + Injectable>(self) -> Self` | 全域 guard，在根模組解析；在模組宣告的 [`AppGuard`](#appguardappinterceptorappfilter) 以及 controller、handler 的 guard 之前執行 |
+| `fn guard<G: Guard + Injectable>(self) -> Self` | 全域 guard，在根模組解析；在模組宣告的 [`AppGuard`](#appguardappinterceptorappfilterappmiddleware) 以及 controller、handler 的 guard 之前執行 |
 | `fn interceptor<I: Interceptor + Injectable>(self) -> Self` | 全域 interceptor，包住模組宣告的 `AppInterceptor` 以及 controller、handler 的 interceptor |
 | `fn filter<F: ExceptionFilter + Injectable>(self) -> Self` | 全域 exception filter；在 handler 與 controller 層級都沒有處理該錯誤型別的 filter 時才比對，比模組宣告的 `AppFilter` 先比對 |
-| `fn error_renderer(self, renderer: ErrorRenderer) -> Self` | 應用的錯誤格式（見 [`ErrorRenderer`](#errorrenderer)），渲染路由上的每一個錯誤；預設 problem+json |
-| `fn middleware<M: Middleware + Injectable>(self) -> Self` | 全域 DI middleware，包住所有路由與 404 fallback |
+| `fn error_renderer<R: ErrorRenderer + Injectable>(self) -> Self` | 應用的錯誤格式（見 [`ErrorRenderer`](#errorrenderer)），在根模組解析；渲染 hornero 回應的每一個錯誤，包括 404、405、panic 與關機的 503；預設 problem+json。再呼叫一次會取代前一個 |
+| `fn middleware<M: Middleware + Injectable>(self) -> Self` | 全域 DI middleware，在根模組解析，包住所有路由與 404 fallback；在模組宣告的 [`AppMiddleware`](#appguardappinterceptorappfilterappmiddleware) 外層，先註冊的在外層 |
 | `fn layer<L>(self, layer: L) -> Self` | 包住整個應用的 tower layer；先加的在外層 |
 | `fn override_provider<T: ?Sized>(self, value: Arc<T>) -> Self` | 以 `value` 取代所有 `T` 的 provider；原本的依賴不再需要 |
 | `fn override_value<T>(self, value: T) -> Self` | 同上，傳值 |
@@ -43,11 +43,13 @@ pub struct Hornero { /* ... */ }
 | `fn override_guard<G>(self, guard: impl Guard) -> Self` | 以任意 `Guard` 取代所有用到 guard `G` 的地方 |
 | `fn override_interceptor<I>(self, interceptor: impl Interceptor) -> Self` | 同上，interceptor |
 | `fn override_filter<F>(self, filter: impl ExceptionFilter) -> Self` | 同上，exception filter |
+| `fn override_middleware<M>(self, middleware: impl Middleware) -> Self` | 同上，DI middleware：`Hornero::middleware`、模組的 `middleware` 與 `AppMiddleware<M>` 註冊的都會被替換，原本 middleware 的依賴不再需要 |
+| `fn override_error_renderer<R>(self, renderer: impl ErrorRenderer) -> Self` | 以任意 `ErrorRenderer` 取代 `error_renderer::<R>()` 註冊的 renderer；沒有註冊 `R` 時是 `UnusedOverride` |
 | `fn override_extractor<E: Extractor>(self, extractor: impl Extractor<Output = E::Output>) -> Self` | 以 `Output` 相同的任意 `Extractor` 取代所有 `Extracted<E>` 參數 |
 | `fn routes(&self) -> Result<Routes, BootError>` | 列出所有 controller 路由（見 [`Routes`](#routesrouteinfo-與-enhancerinfo)），和 `validate` 一樣驗證依賴圖與路由、不建構任何東西；產生 API 文件用 |
 | `fn validate(&self) -> Result<(), BootError>` | 只驗證依賴圖與路由，不建構任何東西。路由衝突用 dry-run 組裝 router 來檢查（controller 路由用佔位 handler，`mount_router` 用真正的 router），所以 axum 自己會拒絕的衝突（例如 mount 與 controller 路由重疊）在這裡就會找到；需要 DI 的 `mount(..)` factory 只有 `build` 檢查得到 |
 | `async fn build(self) -> Result<App, BootError>` | 驗證、建構所有 singleton、組出 router，再執行 `on_module_init` 與 `on_application_bootstrap`。建構之後任何一步失敗，都會觸發 `Shutdown` 並對已建構的有 hook 的 singleton 執行 `on_module_destroy` 與 `on_application_shutdown`（反向依賴順序），清理失敗接在原本的問題之後 |
-| `async fn listen(self, addr: impl ToSocketAddrs) -> Result<(), BoxError>` | `build` 後開始 serve，直到收到 SIGINT / SIGTERM 或 `Shutdown::trigger`，最後執行關閉 hook；位址無法綁定時，先執行關閉 hook 再回傳錯誤：一個與綁定錯誤同 `ErrorKind` 的 `io::Error`，關閉 hook 也失敗時它的 `source()` 是 `ShutdownError`。先 `build` 再綁定是刻意的：port 一開就會通過 TCP health check，應用卻還沒啟動完 |
+| `async fn listen(self, addr: impl ToSocketAddrs) -> Result<(), BoxError>` | `build` 之後呼叫 [`App::listen`](#app)：綁定 `addr`、serve 到收到 SIGINT / SIGTERM 或 `Shutdown::trigger`，最後執行關閉 hook；位址無法綁定時先執行關閉 hook 再回傳錯誤。位址要從設定讀取時（build 之後才知道），改成自己 `build` 再呼叫 `App::listen` |
 
 `layer` 的完整 bound 與 axum 的 `Router::layer` 相同：`L: Layer<Route> + Clone + Send + Sync + 'static`，且 `L::Service` 是回應為 `IntoResponse`、錯誤為 `Infallible` 的 `Service<Request>`。
 
@@ -81,15 +83,16 @@ hornero.validate().unwrap();
 pub struct App { /* ... */ }
 ```
 
-已啟動的應用：所有 singleton 都已建構，`on_module_init` 與 `on_application_bootstrap` 都已執行。
+已啟動的應用：所有 singleton 都已建構，`on_module_init` 與 `on_application_bootstrap` 都已執行。標了 `#[must_use]`：請 `listen`、`serve` 或 `close` 它，直接 drop 不會執行關閉 hook。
 
 | 方法 | 說明 |
 |---|---|
 | `fn router(&self) -> Router` | 組好的 axum `Router`（clone 成本很低） |
 | `fn routes(&self) -> &Routes` | 所有 controller 路由，與 `Hornero::routes` 相同 |
 | `fn shutdown_handle(&self) -> Shutdown` | 應用的 `Shutdown`；呼叫 `trigger()` 會停止 `serve` |
-| `fn get<T: ?Sized>(&self) -> Option<Arc<T>>` | 依型別取得 singleton：根模組看得到的那個，或整個應用唯一的那個。service locator，只給測試與啟動程式碼使用 |
+| `fn get<T: ?Sized>(&self) -> Option<Arc<T>>` | 依型別取得 singleton：根模組看得到的那個，或整個應用唯一的那個。service locator，只用於測試與啟動程式碼（例如讀取要綁定的位址）；handler 與 provider 一律宣告依賴 |
 | `fn get_qualified<T: ?Sized, Q>(&self) -> Option<Arc<T>>` | 同上，取得以 qualifier `Q` 註冊的 `T` |
+| `async fn listen(self, addr: impl ToSocketAddrs) -> Result<(), BoxError>` | 綁定 `addr`、記錄位址，再 `serve`。位址無法綁定時，先 `close`（執行關閉 hook，init hook 啟動的東西不會遺留）再回傳錯誤：一個與綁定錯誤同 `ErrorKind` 的 `io::Error`，關閉 hook 也失敗時它的 `source()` 是 `ShutdownError`。給 build 之後才知道位址的應用用，例如從設定讀取（`app.get::<ServerConfig>()`）。先 build 再綁定是刻意的：port 一開就會通過 TCP health check，應用卻還沒啟動完 |
 | `async fn serve(self, listener: TcpListener) -> Result<(), BoxError>` | 在 `listener` 上 serve，處理 graceful shutdown，最後執行關閉 hook；handler 可以使用 `ConnectInfo<SocketAddr>`；等待進行中 request 的時間受 `Hornero::shutdown_timeout` 限制 |
 | `async fn close(self) -> Result<(), ShutdownError>` | 觸發 `Shutdown`，再依反向依賴順序執行 `on_module_destroy` 與 `on_application_shutdown`；即使有 hook 失敗也會全部執行 |
 
@@ -129,7 +132,7 @@ pub struct ModuleDef { /* ... */ }
 |---|---|
 | `fn global(&mut self)` | 讓本模組的 exports 對所有模組可見 |
 | `fn import(&mut self, module: impl Module)` | import 一個模組 |
-| `fn provide<T: Provide>(&mut self)` | 註冊 class provider（任何 `Injectable` 型別；`Qualified<T, Q>` 以 qualifier `Q` 註冊 `T`），或全域 enhancer token，例如 `AppGuard<G>`；見 [`Provide`](#trait-provide) |
+| `fn provide<T: Provide>(&mut self)` | 註冊 class provider（任何 `Injectable` 型別；`Qualified<T, Q>` 以 qualifier `Q` 註冊 `T`），或全域 enhancer token，例如 `AppGuard<G>`、`AppMiddleware<M>`；見 [`Provide`](#trait-provide) |
 | `fn provide_value<T>(&mut self, value: T)` | 註冊固定值（`useValue`） |
 | `fn provide_arc<T: ?Sized>(&mut self, value: Arc<T>)` | 註冊固定的 `Arc`，可以是 `Arc<dyn Trait>` |
 | `fn factory<Args, F: FactoryFn<Args>>(&mut self, f: F)` | 註冊 async factory，參數是注入的 [`Dependency`](#trait-dependency)（`Arc<T>`、`Qualified<T, Q>` 或它們的 `Option`） |
@@ -138,7 +141,7 @@ pub struct ModuleDef { /* ... */ }
 | `fn export<T: ?Sized>(&mut self)` | export 一個 provider：本模組提供的，或 import 進來的（轉出） |
 | `fn export_qualified<T: ?Sized, Q>(&mut self)` | 同上，export 以 qualifier `Q` 註冊的 `T` |
 | `fn export_module<M: Module>(&mut self)` | 轉出型別為 `M` 的 import 的所有 exports，不論是哪個值（`for_root(..)` 也可以）；與自己 export 的 local provider 同型別時 local 優先，幾個轉出來源（包括同一模組型別的幾個實例）指向不同 provider 時是 `AmbiguousReexport` 啟動錯誤 |
-| `fn middleware<M: Middleware + Injectable>(&mut self)` | 只包住本模組 controller 與 mount 的路由的 DI middleware，包括 mount 在非 `/` 前綴的 router 自己的 fallback；交給應用 fallback 的 request（包括掛在 `/` 的 router 的 fallback）不經過它 |
+| `fn middleware<M: Middleware + Injectable>(&mut self)` | 只包住本模組 controller 與 mount 的路由的 DI middleware，包括 mount 在非 `/` 前綴的 router 自己的 fallback；交給應用 fallback 的 request（包括掛在 `/` 的 router 的 fallback）不經過它。要從模組包住整個應用，用 `provide::<AppMiddleware<M>>()` |
 | `fn layer<L>(&mut self, layer: L)` | 只包住本模組 controller 與 mount 的路由的 tower layer；fallback 的範圍同上 |
 | `fn mount_router(&mut self, path: impl Into<String>, router: Router)` | 掛進一個 axum `Router`（L0） |
 | `fn mount<Args, F>(&mut self, path: impl Into<String>, f: F)` | 掛進一個由 factory 產生的 `Router`；`F: FactoryFn<Args, Output = Router>` |
@@ -174,9 +177,10 @@ impl<T: Injectable, Q> Provide for Qualified<T, Q> { /* m.provider(ProviderDef::
 impl<G: Guard + Injectable> Provide for AppGuard<G> { /* ... */ }
 impl<I: Interceptor + Injectable> Provide for AppInterceptor<I> { /* ... */ }
 impl<F: ExceptionFilter + Injectable> Provide for AppFilter<F> { /* ... */ }
+impl<M: Middleware + Injectable> Provide for AppMiddleware<M> { /* ... */ }
 ```
 
-`ModuleDef::provide::<T>()` 與 `#[module(providers = [T])]` 接受的型別。一般的 `Injectable` 型別註冊成 class provider；[`Qualified<T, Q>`](#qualified) 把 `T` 註冊在 qualifier `Q` 之下；[`AppGuard<G>`、`AppInterceptor<I>`、`AppFilter<F>`](#appguardappinterceptorappfilter) 則註冊全域 enhancer。型別沒有實作 `Injectable` 時，編譯錯誤是「`` `T` is not injectable ``」。
+`ModuleDef::provide::<T>()` 與 `#[module(providers = [T])]` 接受的型別。一般的 `Injectable` 型別註冊成 class provider；[`Qualified<T, Q>`](#qualified) 把 `T` 註冊在 qualifier `Q` 之下；[`AppGuard<G>`、`AppInterceptor<I>`、`AppFilter<F>`、`AppMiddleware<M>`](#appguardappinterceptorappfilterappmiddleware) 則註冊全域 enhancer。型別沒有實作 `Injectable` 時，編譯錯誤是「`` `T` is not injectable ``」。
 
 ### `Identity`
 
@@ -229,7 +233,7 @@ pub trait Injectable: Send + Sync + Sized + 'static {
 | `LIFECYCLE` | 生命週期 hook，用 `hornero::hooks::<Self>()` 啟用 |
 | `dependencies()` | 依賴的 `Key`，順序與 `construct` 取用的順序一致；帶 qualifier 的依賴寫 `Key::of::<T>().qualified::<Q>()`，可選的依賴加上 `.optional()` |
 | `construct(resolver)` | 從 `resolver` 取得依賴並建構實例；可以用 `async fn` 實作 |
-| `describe(meta)` | 型別當作 guard、interceptor、filter 或 middleware 使用時描述自己的 metadata，從路由表的 [`EnhancerInfo::meta`](#routesrouteinfo-與-enhancerinfo) 讀回；預設什麼都不放。開啟 `hornero` 的 `openapi` feature 時，`#[derive(Injectable)]` 會替實作 `ApiSecurity` 的 guard 填入 security scheme；手寫的 impl 呼叫 `hornero_openapi::describe_security::<Self>(meta)` |
+| `describe(meta)` | 型別當作 guard、interceptor、filter 或 middleware 使用時描述自己的 metadata，從路由表的 [`EnhancerInfo::meta`](#routesrouteinfo-與-enhancerinfo) 讀回；預設什麼都不放。開啟 `hornero` 的 `openapi` feature 時，`#[derive(Injectable)]` 會替實作 `ApiSecurity` 的 guard 填入 security scheme、替實作 `ApiErrors` 的 filter 填入錯誤回應；手寫的 impl 呼叫 `hornero_openapi::describe_security::<Self>(meta)` 或 `describe_errors::<Self>(meta)` |
 
 ```rust
 use hornero::{BoxError, Injectable, Key, Resolver};
@@ -286,14 +290,14 @@ type-erased 的 provider 註冊：滿足哪個 key、依賴什麼、如何建構
 |---|---|
 | `fn injectable<T: Injectable>() -> ProviderDef` | class provider |
 | `fn bind<D: ?Sized, I: Injectable>(coerce: fn(Arc<I>) -> Arc<D>) -> ProviderDef` | 建構 `I`，以 `Arc<D>` 提供；`bind!` 會寫好 `coerce` |
-| `fn value<T>(value: T) -> ProviderDef` | 固定值 |
-| `fn from_arc<T: ?Sized>(value: Arc<T>) -> ProviderDef` | 固定的 `Arc`，可以是 `Arc<dyn Trait>` |
+| `fn value<T>(value: T) -> ProviderDef` | 固定值。只有這一個實例，不能是 `Scope::Transient` |
+| `fn from_arc<T: ?Sized>(value: Arc<T>) -> ProviderDef` | 固定的 `Arc`，可以是 `Arc<dyn Trait>`；和 `value` 一樣不能是 transient |
 | `fn factory<Args, F: FactoryFn<Args>>(f: F) -> ProviderDef` | async factory，參數是注入的 [`Dependency`](#trait-dependency) |
 | `fn from_fn<T: ?Sized, F, Fut>(deps: Vec<Key>, f: F) -> ProviderDef` | 最底層：明確列出依賴，`f: Fn(Resolver) -> Fut`，`Fut: Future<Output = Result<Arc<T>, BoxError>>` |
 
 | Builder 與存取 | 說明 |
 |---|---|
-| `fn scope(self, scope: Scope) -> Self` | 設定 scope |
+| `fn scope(self, scope: Scope) -> Self` | 設定 scope。`value` 或 `from_arc` 的 provider 最後是 `Scope::Transient` 時，啟動時回報 `Problem::InvalidProvider`：每個使用者會共用那一個實例 |
 | `fn qualified<Q: 'static>(self) -> Self` | 以 qualifier `Q` 註冊，讓同一個模組可以有多個同型別的 provider；使用方以 `#[inject(qualifier = Q)]` 或 [`Qualified<T, Q>`](#qualified) 指定 |
 | `fn with_hooks<T: Lifecycle>(self) -> Self` | 為型別為 `T` 的 factory 或 value provider 啟用 hook；`T` 必須是這個 provider 的型別（qualifier 不影響），否則啟動時回報 `Problem::InvalidProvider` |
 | `fn key(&self) -> Key` | 這個 provider 滿足的 key |
@@ -507,7 +511,7 @@ pub struct ControllerDef<C> { /* ... */ }
 | `fn filter<F: ExceptionFilter + Injectable>(&mut self) -> &mut Self` | controller 層級的 exception filter |
 | `fn meta<T: Send + Sync + 'static>(&mut self, value: T) -> &mut Self` | controller 層級的 metadata；handler 層級的同型別值優先 |
 | `fn route<H, Args>(&mut self, method: Method, path: impl Into<String>, name: &'static str, handler: H) -> &mut RouteDef` | 註冊路由；`H: RouteHandler<C, Args>` |
-| `fn get` / `post` / `put` / `patch` / `delete(&mut self, path, name, handler) -> &mut RouteDef` | `route` 的簡寫 |
+| `fn get` / `post` / `put` / `patch` / `delete` / `head` / `options(&mut self, path, name, handler) -> &mut RouteDef` | `route` 的簡寫，對應 `#[get]`、`#[post]`、`#[put]`、`#[patch]`、`#[delete]`、`#[head]`、`#[options]` |
 
 ### `RouteDef`
 
@@ -672,27 +676,44 @@ assert_eq!(res.json::<serde_json::Value>()["detail"], "item 3 is out of stock");
 ### `ErrorRenderer`
 
 ```rust,ignore
-pub type ErrorRenderer = fn(&HttpError, &RouteContext) -> Response;
+pub trait ErrorRenderer: Send + Sync + 'static {
+    fn render(&self, err: &HttpError, route: Option<&RouteContext>) -> Response;
+}
+
+pub struct ProblemJson;
+impl ErrorRenderer for ProblemJson { /* err.render() */ }
 ```
 
-應用的錯誤格式，用 [`Hornero::error_renderer`](#hornero) 設定；沒有設定時是 `HttpError::render`（problem+json）。它渲染路由上的每一個錯誤：guard、interceptor、extractor 與 handler 的錯誤，以及 axum extractor 的 rejection，收到的是 filter 轉換之後的錯誤。hornero 接著把 `err.headers()` 加到它的回應上，並把錯誤放進回應的 extensions（`HttpError::in_response`、5xx log）。不經過路由的回應（404 fallback、405、panic、middleware 的錯誤、關機逾時的 503）不套用 renderer。
+應用的錯誤格式，用 [`Hornero::error_renderer::<R>()`](#hornero) 註冊（`R: ErrorRenderer + Injectable`），和 `Hornero::guard` 一樣在根模組解析，所以可以注入 provider；沒有註冊時是 `ProblemJson`，也就是 `HttpError::render`（problem+json）。設計見 [ADR-0009](../adr/0009-injectable-error-renderer.md)。
 
-### `AppGuard`、`AppInterceptor`、`AppFilter`
+| 項目 | 說明 |
+|---|---|
+| `fn render(&self, err, route) -> Response` | 收到 filter 轉換之後的錯誤。`route` 是回應它的路由；不屬於任何路由的 404 fallback、405、panic 的 500 與關機逾時的 503 是 `None` |
+| 範圍 | guard、interceptor、extractor 與 handler 的錯誤、axum extractor 的 rejection，以及上面四種；middleware 自己產生的回應不經過 renderer |
+| 之後 | hornero 把 `err.headers()` 加到回應上，並把錯誤放進回應的 extensions（`HttpError::in_response`、5xx log）。405 的 `Allow` 由 axum 在渲染之後加上，在回應上、不在 `err.headers()` 裡 |
+| 同步、不能 panic | 它也在 panic 處理裡執行；需要的資料在建構時注入 |
+| `ProblemJson` | 預設格式；自訂 renderer 可以把不處理的錯誤交給 `ProblemJson.render(err, route)` |
+| 替換 | `Hornero::override_error_renderer::<R>(..)`、`TestAppBuilder::override_error_renderer::<R>(..)` |
+
+### `AppGuard`、`AppInterceptor`、`AppFilter`、`AppMiddleware`
 
 ```rust,ignore
 pub struct AppGuard<G>(/* ... */);
 pub struct AppInterceptor<I>(/* ... */);
 pub struct AppFilter<F>(/* ... */);
+pub struct AppMiddleware<M>(/* ... */);
 ```
 
-在模組裡註冊套用到整個應用所有路由的 guard、interceptor、exception filter，相當於 Nest 的 `{ provide: APP_GUARD, useClass: G }`、`APP_INTERCEPTOR`、`APP_FILTER`。它們是 token 型別，不會被建構，放進 `providers` 或傳給 `ModuleDef::provide` 即可。
+在模組裡註冊套用到整個應用的 guard、interceptor、exception filter 與 middleware，相當於 Nest 的 `{ provide: APP_GUARD, useClass: G }`、`APP_INTERCEPTOR`、`APP_FILTER`，以及模組 `configure` 裡的 `consumer.apply(M).forRoutes('*')`。它們是 token 型別，不會被建構，放進 `providers` 或傳給 `ModuleDef::provide` 即可。
+
+`AppMiddleware<M>` 和 `Hornero::middleware::<M>()` 一樣包住整個應用，包括 404 fallback；`ModuleDef::middleware` 則只包住宣告它的模組的路由。
 
 | 規則 | 說明 |
 |---|---|
 | 解析 | `G` 在宣告它的模組裡解析，可以依賴該模組沒有 export 的 provider；依賴看不到時，啟動時報 `MissingDependency` |
-| 順序 | 先執行 `Hornero::guard` 等 builder 上註冊的，再執行模組宣告的；被 import 的模組先於 import 它的模組，同一模組依宣告順序 |
-| 重複 | 同一模組宣告兩次 `AppGuard<G>` 是 `DuplicateProvider`；不同模組型別各自宣告會各執行一次；同一模組型別的多個實例（`Identity::Instance` 或不同 key）宣告同一個是 `DuplicateGlobalEnhancer` |
-| 替換 | `override_guard::<G>`（`override_interceptor`、`override_filter` 同理）同樣會替換這些全域 enhancer |
+| 順序 | 先執行 `Hornero::guard` 等 builder 上註冊的，再執行模組宣告的；被 import 的模組先於 import 它的模組，同一模組依宣告順序。middleware 也一樣：`Hornero::middleware` 在最外層，接著是被 import 的模組宣告的，再來是 import 它的模組宣告的 |
+| 重複 | 同一模組宣告兩次 `AppGuard<G>` 是 `DuplicateEnhancer`；不同模組型別各自宣告會各執行一次；同一模組型別的多個實例（`Identity::Instance` 或不同 key）宣告同一個是 `DuplicateGlobalEnhancer` |
+| 替換 | `override_guard::<G>`（`override_interceptor`、`override_filter`、`override_middleware` 同理）同樣會替換這些全域 enhancer |
 
 Rust 沒有 Nest 的 multi-provider，同一個 key 只能註冊一次。每個 `AppGuard<X>` 都是不同的型別，所以一個模組可以註冊任意多個全域 guard。
 
@@ -761,7 +782,15 @@ pub trait Middleware: Send + Sync + 'static {
 }
 ```
 
-需要依賴、但與路由無關的 middleware。在 guard 之前執行，不知道是哪條路由。必須是 singleton。不需要依賴的 middleware 請直接用 tower layer。
+需要依賴、但與路由無關的 middleware。在 guard 之前執行，不知道是哪條路由。不需要依賴的 middleware 請直接用 tower layer。
+
+| 註冊 | 範圍 |
+|---|---|
+| `Hornero::middleware::<M>()` | 整個應用（含 404 fallback），在根模組解析 |
+| 模組 `providers` 裡的 [`AppMiddleware<M>`](#appguardappinterceptorappfilterappmiddleware) | 整個應用（含 404 fallback），在宣告的模組解析 |
+| `ModuleDef::middleware::<M>()`、`#[module(middlewares = [M])]` | 只包住該模組的路由與 mount |
+
+測試時用 `Hornero::override_middleware::<M>(..)` 替換。
 
 ### `RouteContext`
 
@@ -829,6 +858,7 @@ pub struct EnhancerInfo { /* ... */ }
 | `fn module(&self) -> &str` | 註冊這個 controller 的模組名稱 |
 | `fn meta<T: Send + Sync + 'static>(&self) -> Option<&T>` | 型別為 `T` 的 metadata，與 guard 在 `RouteContext::meta` 看到的相同：handler 層級優先於 controller 層級 |
 | `fn guards(&self) -> &[EnhancerInfo]` | 這條路由會執行的 guard，依執行順序：全域的（先 `Hornero::guard`，再模組宣告的 `AppGuard`）、controller 的、handler 的 |
+| `fn filters(&self) -> &[EnhancerInfo]` | 可能轉換這條路由拋出的錯誤的 exception filter，依比對順序（第一個符合錯誤型別的處理）：handler 的、controller 的、全域的（先 `Hornero::filter`，再模組宣告的 `AppFilter`） |
 | `fn extractors(&self) -> &[EnhancerInfo]` | handler 要求的 `Extractor`，依參數順序，重複的只列一次 |
 
 | `EnhancerInfo` 的方法 | 說明 |
@@ -836,7 +866,7 @@ pub struct EnhancerInfo { /* ... */ }
 | `fn name(&self) -> &str` | enhancer 名稱（不含路徑的型別名稱） |
 | `fn type_id(&self) -> TypeId` | enhancer 型別的 `TypeId` |
 | `fn is<T: 'static>(&self) -> bool` | enhancer 是否為 `T` |
-| `fn meta<T: Send + Sync + 'static>(&self) -> Option<&T>` | enhancer 用 [`Injectable::describe`](#trait-injectable) 描述自己的 metadata，例如 `hornero-openapi` 從實作 `ApiSecurity` 的 guard 或 extractor 取得的 security scheme |
+| `fn meta<T: Send + Sync + 'static>(&self) -> Option<&T>` | enhancer 用 [`Injectable::describe`](#trait-injectable) 描述自己的 metadata，例如 `hornero-openapi` 從實作 `ApiSecurity` 的 guard 或 extractor 取得的 security scheme，或從實作 `ApiErrors` 的 filter 取得的錯誤回應 |
 
 ```rust
 use hornero::prelude::*;
@@ -898,6 +928,8 @@ pub struct HttpError { /* ... */ }
 | `fn internal(message) -> Self` | 500 |
 | `fn from_boxed(source: BoxError) -> Self` | 500 `internal server error`，`source` 成為內部原因。是回答：exception filter 看不到 |
 | `impl<E: std::error::Error + Send + Sync + 'static> From<E>` | `?` 做的轉換：拋出 `err`，交給 `Error = E` 的 exception filter；沒有 filter 時是 500 `internal server error`，log 寫出 `E` 的型別。axum 預設 feature 裡的 rejection（`JsonRejection`、`QueryRejection`、`PathRejection` 等，以及組成它們的 `JsonSyntaxError`、`FailedToDeserializeQueryString` 等變體；開啟 `multipart` feature 時也包括讀取 `Multipart` 的錯誤；`ws` 的型別不在內，需要 filter）保留原本的狀態碼與訊息，是回答，filter 看不到，與 handler 參數的 rejection 相同 |
+| `fn raise<E: Into<BoxError>>(err: E) -> Self` | 和 `?` 相同的**拋出**，給 `?` 轉換不了的錯誤：`BoxError` 等任何能轉成 `BoxError` 的值，寫成 `.map_err(HttpError::raise)?`。filter 比對的是 box 裡面的具體型別；box 裡的 axum rejection 一樣保留狀態碼、是回答。沒有 filter 時是 500，log 把 `BoxError` 寫成 `boxed error`（box 看不出內層型別），其他型別寫出型別名稱。`anyhow::Error` 轉成 box 後裡面是 anyhow 的包裝型別，filter 比對不到，要先 `downcast` 成具體型別。和 `from_boxed` 的差別：`from_boxed` 是回答，filter 看不到 |
+| `async fn from_rejection(response: Response) -> Result<HttpError, Response>` | 讀取 axum extractor 轉成回應的 rejection，和 hornero 讀取 handler 參數的 rejection 相同：回應帶有 `HttpError` 時取回它（含回應加上的 header 與狀態碼）；其他 4xx / 5xx 取狀態碼、body 文字與 header（不保留 `Content-Type`、`Content-Length`、`Content-Encoding`，有 `Content-Encoding` 的 body 不當成文字讀）；不是錯誤狀態的回應（例如 `Redirect`）以 `Err(response)` 原樣交回。給包住其他 extractor 的 extractor 使用，例如 `hornero-validation` 的 `Valid` |
 
 | Builder | 說明 |
 |---|---|
@@ -912,7 +944,7 @@ pub struct HttpError { /* ... */ }
 | `fn details(&self) -> Option<&Value>` | 結構化細節 |
 | `fn headers(&self) -> &HeaderMap` | 隨錯誤攜帶的回應 header（401 預設含 `WWW-Authenticate: Bearer`） |
 | `fn source(&self) -> Option<&(dyn Error + Send + Sync + 'static)>` | 內部原因 |
-| `fn downcast_ref<E: Error + 'static>(&self) -> Option<&E>` | 內部原因是 `E` 時取得它：`?` 轉換的錯誤，或傳給 `from_boxed` / `with_source` 的錯誤。不會往 source chain 裡找 |
+| `fn downcast_ref<E: Error + 'static>(&self) -> Option<&E>` | 內部原因是 `E` 時取得它：`?` 轉換的錯誤、`raise` 的 box 裡的錯誤，或傳給 `from_boxed` / `with_source` 的錯誤。不會往 source chain 裡找 |
 | `fn is<E: Error + 'static>(&self) -> bool` | 內部原因是否為 `E`。filter 轉換之後仍成立，interceptor 與 renderer 可以用它分辨原始的 domain error |
 | `fn in_response(response: &Response) -> Option<&HttpError>` | `response` 背後的 `HttpError`（filter 轉換之後的）。給只看得到回應的 middleware 與 tower layer 使用；interceptor 直接收到錯誤。見 [依 request 資料呈現錯誤](../guide/06-scopes.md#依-request-資料呈現錯誤) |
 | `fn to_problem(&self) -> Value` | problem document：`type`、`title`、`status`、`detail`，以及選用的 `errors` |
@@ -937,6 +969,11 @@ assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().to_string(), "disk full
 
 let response = err.render();
 assert_eq!(response.headers()["content-type"], "application/problem+json");
+
+// `?` 轉換不了 `BoxError`：`raise` 一樣拋出，filter 看得到 box 裡的 `io::Error`
+let boxed: BoxError = Box::new(std::io::Error::other("disk full"));
+let err = HttpError::raise(boxed);
+assert!(err.is::<std::io::Error>());
 ```
 
 ### `BootError`
@@ -973,6 +1010,7 @@ pub struct ShutdownError { /* ... */ }
 | `AmbiguousDependency` | `consumer`、`dependency`、`candidates`、`hint` | 依賴在同一層有多個來源；guard、interceptor、filter 的目標，以及 `export::<T>()` 轉出的型別也適用 |
 | `AmbiguousReexport` | `module`、`dependency`、`candidates`、`hint` | `export_module` 轉出的幾個模組（或同一模組型別的幾個實例）export 了同一型別的不同 provider |
 | `DuplicateProvider` | `provider`、`module` | 同一模組重複註冊同一型別 |
+| `DuplicateEnhancer` | `enhancer`、`list` | 同一份清單列了兩次同一個 enhancer：`Hornero` 上的同種 enhancer、一個 controller 或一個 handler 的 guard / interceptor / filter、一個模組的 middleware，或一個模組 `providers` 裡的 `AppGuard<G>` 等 token。不同層級的清單可以重複，每一層都會執行 |
 | `CircularDependency` | `path` | provider 之間的循環依賴 |
 | `CircularImport` | `path` | 模組之間的循環 import |
 | `InvalidExport` | `module`、`export` | export 了既沒提供、也沒 import 的型別 |
@@ -981,7 +1019,7 @@ pub struct ShutdownError { /* ... */ }
 | `DuplicateGlobalEnhancer` | `enhancer`、`module`、`instances` | 同一模組型別的多個實例宣告了同一個全域 enhancer |
 | `ScopeViolation` | `item`、`reason` | 有 hook 的 provider 或 controller 宣告成 transient |
 | `UnusedOverride` | `provider` | override 了沒有任何模組提供的型別 |
-| `InvalidProvider` | `provider`、`reason` | provider 的註冊本身有誤，例如 `with_hooks::<T>()` 的 `T` 不是這個 provider 的型別 |
+| `InvalidProvider` | `provider`、`reason`、`hint` | provider 的註冊本身有誤，例如 `with_hooks::<T>()` 的 `T` 不是這個 provider 的型別，或固定的值（`value`、`from_arc`）宣告成 `Scope::Transient`；`hint` 依原因給出修正方式 |
 | `InvalidRoute` | `handler`、`reason` | 舊路徑語法、不支援的 method、axum 拒絕的路由 |
 | `DuplicateRoute` | `method`、`path`、`first`、`second` | 兩個 handler 處理同一個 method 與路徑 |
 | `Construction` | `item`、`source` | provider 建構失敗 |

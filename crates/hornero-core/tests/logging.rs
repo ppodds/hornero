@@ -65,6 +65,15 @@ async fn only_responses_still_failing_after_filters_are_logged() {
     assert!(logged.contains("unhandled"), "{logged}");
     assert!(logged.contains("BillingError"), "{logged}");
 
+    // Raised from a box: the type is hidden, the source chain is not.
+    get(&router, "/domain/boxed-billing").await;
+    let logged = take(&logs);
+    assert!(logged.contains("unhandled boxed error"), "{logged}");
+    assert!(
+        logged.contains("card 4242 declined: payment gateway timed out"),
+        "{logged}"
+    );
+
     // Caught but still a 500: the original error is logged.
     get(&router, "/domain/todos/0").await;
     assert!(take(&logs).contains("todo table is locked"));

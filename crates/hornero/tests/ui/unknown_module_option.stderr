@@ -1,4 +1,4 @@
-error: unknown module option; expected `imports`, `providers`, `controllers`, `exports`, `middlewares` or `global`
+error: unknown module option; expected `imports`, `providers`, `controllers`, `exports`, `middlewares`, `layers`, `extend` or `global`
  --> tests/ui/unknown_module_option.rs:3:10
   |
 3 | #[module(provders = [])]

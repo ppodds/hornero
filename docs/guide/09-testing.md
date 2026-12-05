@@ -224,6 +224,8 @@ async fn lists_todos() {
 | `override_guard::<G>(guard)` | 所有用到 guard `G` 的地方；替換品可以是任何實作 `Guard` 的型別 |
 | `override_interceptor::<I>(interceptor)` | 同上，interceptor |
 | `override_filter::<F>(filter)` | 同上，exception filter |
+| `override_middleware::<M>(middleware)` | 同上，DI middleware：`Hornero::middleware`、模組的 `middlewares` 與 `AppMiddleware<M>` 都會被替換 |
+| `override_error_renderer::<R>(renderer)` | `Hornero::error_renderer::<R>()` 註冊的 renderer，例如讓測試讀到預設的 problem+json |
 | `override_extractor::<E>(extractor)` | 所有 `Extracted<E>` 參數；替換品可以是任何 `Output` 相同的 `Extractor`，不影響注入 `E` 的 provider（那要用 `override_value`） |
 | `configure(\|hornero\| ...)` | 其他 `Hornero` 設定：全域 enhancer、layer、global prefix |
 

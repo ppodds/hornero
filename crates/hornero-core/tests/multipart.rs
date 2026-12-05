@@ -11,8 +11,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use common::send;
 use hornero_core::{
-    BoxError, Controller, ControllerDef, ExceptionFilter, Hornero, HttpError, Injectable, Key,
-    Module, ModuleDef, Resolver, RouteContext,
+    BoxError, Controller, ControllerDef, ErrorRenderer, ExceptionFilter, Hornero, HttpError,
+    Injectable, Key, Module, ModuleDef, Resolver, RouteContext,
 };
 
 macro_rules! unit_injectable {
@@ -137,9 +137,13 @@ impl Module for App {
     }
 }
 
+unit_injectable!(Plain, MultipartCause);
+
 /// Renders errors as their bare message, so assertions read the text.
-fn plain(err: &HttpError, _: &RouteContext) -> Response {
-    (err.status(), err.message().to_owned()).into_response()
+impl ErrorRenderer for Plain {
+    fn render(&self, err: &HttpError, _: Option<&RouteContext>) -> Response {
+        (err.status(), err.message().to_owned()).into_response()
+    }
 }
 
 #[tokio::test]
@@ -164,7 +168,7 @@ async fn multipart_errors_keep_axum_s_status() {
     assert!(truncated().len() < LIMIT && form().len() > LIMIT);
     let router = Hornero::new(App)
         .layer(DefaultBodyLimit::max(LIMIT))
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -238,13 +242,15 @@ impl ExceptionFilter for TeapotUploads {
 }
 
 /// Renders `<status> multipart=<whether the source is a MultipartError>`.
-fn multipart_cause(err: &HttpError, _: &RouteContext) -> Response {
-    let multipart = err.is::<MultipartError>();
-    (
-        err.status(),
-        format!("{} multipart={multipart}", err.status().as_u16()),
-    )
-        .into_response()
+impl ErrorRenderer for MultipartCause {
+    fn render(&self, err: &HttpError, _: Option<&RouteContext>) -> Response {
+        let multipart = err.is::<MultipartError>();
+        (
+            err.status(),
+            format!("{} multipart={multipart}", err.status().as_u16()),
+        )
+            .into_response()
+    }
 }
 
 #[tokio::test]
@@ -252,7 +258,7 @@ async fn multipart_errors_are_answers_that_keep_their_source() {
     let router = Hornero::new(App)
         .layer(DefaultBodyLimit::max(LIMIT))
         .filter::<TeapotUploads>()
-        .error_renderer(multipart_cause)
+        .error_renderer::<MultipartCause>()
         .build()
         .await
         .unwrap()

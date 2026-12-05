@@ -25,8 +25,8 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use bytes::Bytes;
 use hornero::{
-    App, BootError, ExceptionFilter, Extractor, Guard, Hornero, Interceptor, Module, ProviderDef,
-    ShutdownError,
+    App, BootError, ErrorRenderer, ExceptionFilter, Extractor, Guard, Hornero, Interceptor,
+    Middleware, Module, ProviderDef, ShutdownError,
 };
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
@@ -150,6 +150,18 @@ impl TestAppBuilder {
         self
     }
 
+    /// Replaces every use of the middleware `M` with `middleware`.
+    pub fn override_middleware<M: 'static>(mut self, middleware: impl Middleware) -> Self {
+        self.hornero = self.hornero.override_middleware::<M>(middleware);
+        self
+    }
+
+    /// Replaces the error renderer `R` registered with `Hornero::error_renderer` with `renderer`.
+    pub fn override_error_renderer<R: 'static>(mut self, renderer: impl ErrorRenderer) -> Self {
+        self.hornero = self.hornero.override_error_renderer::<R>(renderer);
+        self
+    }
+
     /// Replaces every use of the extractor `E` with `extractor`, which outputs the same type.
     pub fn override_extractor<E: Extractor>(
         mut self,
@@ -232,6 +244,16 @@ impl TestClient {
     /// A `DELETE` request.
     pub fn delete(&self, path: &str) -> TestRequest {
         self.request(Method::DELETE, path)
+    }
+
+    /// A `HEAD` request.
+    pub fn head(&self, path: &str) -> TestRequest {
+        self.request(Method::HEAD, path)
+    }
+
+    /// An `OPTIONS` request.
+    pub fn options(&self, path: &str) -> TestRequest {
+        self.request(Method::OPTIONS, path)
     }
 }
 

@@ -1,5 +1,8 @@
 use std::sync::Mutex;
 
+use hornero::axum::extract::Request;
+use hornero::axum::http::HeaderValue;
+use hornero::axum::middleware::Next;
 use hornero::prelude::*;
 use hornero_testing::{MultipartForm, TestApp};
 use http::StatusCode;
@@ -254,4 +257,100 @@ async fn multipart_forms_reach_the_handler_part_by_part() {
 #[should_panic(expected = "invalid multipart field name")]
 fn multipart_field_names_cannot_hold_quotes() {
     let _ = MultipartForm::new().text("a\"b", "x");
+}
+
+#[controller("/probe")]
+struct ProbeController;
+
+#[routes]
+impl ProbeController {
+    #[head("/")]
+    async fn head(&self) -> [(&'static str, &'static str); 1] {
+        [("x-probe", "head")]
+    }
+
+    #[options("/")]
+    async fn options(&self) -> [(&'static str, &'static str); 1] {
+        [("allow", "HEAD, OPTIONS")]
+    }
+}
+
+/// Stamps every response; replaced in the test below.
+#[derive(Injectable)]
+struct Stamp;
+
+impl Middleware for Stamp {
+    async fn handle(&self, req: Request, next: Next) -> Response {
+        let mut response = next.run(req).await;
+        response
+            .headers_mut()
+            .insert("x-stamp", HeaderValue::from_static("real"));
+        response
+    }
+}
+
+struct FakeStamp;
+
+impl Middleware for FakeStamp {
+    async fn handle(&self, req: Request, next: Next) -> Response {
+        let mut response = next.run(req).await;
+        response
+            .headers_mut()
+            .insert("x-stamp", HeaderValue::from_static("fake"));
+        response
+    }
+}
+
+#[module(controllers = [ProbeController], providers = [AppMiddleware<Stamp>])]
+struct ProbeModule;
+
+#[tokio::test]
+async fn head_and_options_requests_have_shorthands() {
+    let app = TestApp::new(ProbeModule).build().await.unwrap();
+    let client = app.client();
+    let response = client.head("/probe").await.assert_status(StatusCode::OK);
+    assert_eq!(response.header("x-probe"), Some("head"));
+    assert_eq!(response.header("x-stamp"), Some("real"));
+    let response = client.options("/probe").await.assert_status(StatusCode::OK);
+    assert_eq!(response.header("allow"), Some("HEAD, OPTIONS"));
+}
+
+#[tokio::test]
+async fn middleware_can_be_overridden() {
+    let app = TestApp::new(ProbeModule)
+        .override_middleware::<Stamp>(FakeStamp)
+        .build()
+        .await
+        .unwrap();
+    let response = app.client().head("/probe").await;
+    assert_eq!(response.header("x-stamp"), Some("fake"));
+}
+
+/// The application's error format in production; the test below reads problem+json instead.
+#[derive(Injectable)]
+struct Terse;
+
+impl ErrorRenderer for Terse {
+    fn render(&self, err: &HttpError, _: Option<&RouteContext>) -> Response {
+        (err.status(), "terse").into_response()
+    }
+}
+
+#[tokio::test]
+async fn the_error_renderer_can_be_overridden() {
+    let app = TestApp::new(ProbeModule)
+        .configure(|hornero| hornero.error_renderer::<Terse>())
+        .override_error_renderer::<Terse>(hornero::ProblemJson)
+        .build()
+        .await
+        .unwrap();
+    let response = app
+        .client()
+        .get("/nowhere")
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/problem+json")
+    );
 }

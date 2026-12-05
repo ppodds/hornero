@@ -51,10 +51,11 @@ hornero 保留了 Nest 的架構（模組、provider、controller、enhancer、s
 | `APP_INTERCEPTOR` / `APP_FILTER` | `AppInterceptor<I>` / `AppFilter<F>` | 同上；`Hornero::filter` 註冊的 filter 先比對 |
 | `@Roles('admin')`（`SetMetadata` + `Reflector`） | `#[meta(Roles(&["admin"]))]`，讀取 `ctx.route.meta::<Roles>()` | 以型別為 key，不需要自訂 decorator |
 | `NestInterceptor`（RxJS） | `Interceptor`：`async fn(ctx, req, next: CallHandler) -> Result<Response, HttpError>` | `next.handle(req).await` 回傳 `Result`，錯誤是 `Err` 值，不用 `catchError` |
-| `HttpException` | `HttpError` | 預設渲染成 problem+json；`Hornero::error_renderer` 換成自己的格式 |
+| `HttpException` | `HttpError` | 預設渲染成 problem+json；`Hornero::error_renderer::<R>()` 換成自己的格式（`R` 是可注入的 `ErrorRenderer`，404 與 405 也用它） |
 | `@Catch(TodoError)` + `ExceptionFilter` | `ExceptionFilter` 的 `type Error = TodoError` | `catch` 回傳 `HttpError`，格式交給 renderer；handler、controller、global 的順序，越具體越先處理 |
 | `throw new TodoNotFound()` | `return Err(TodoError::NotFound(id))?`，或對回傳 `TodoError` 的呼叫用 `?` | 沒有 filter 處理就是 500，log 會寫出錯誤的型別 |
-| `NestMiddleware` + `configure(consumer)` | `Middleware` + `middlewares = [..]`，或 tower layer | 不需要 DI 時直接用 tower-http |
+| `NestMiddleware` + `configure(consumer)` | `Middleware` + `middlewares = [..]`，或 tower layer | 只包住該模組的路由；不需要 DI 時直接用 tower-http |
+| `consumer.apply(M).forRoutes('*')` / `app.use()` | `providers = [AppMiddleware<M>]` / `Hornero::middleware::<M>()` | 包住整個應用（含 404）；`AppMiddleware` 在宣告的模組解析 |
 | `app.setGlobalPrefix('api')` | `Hornero::global_prefix("/api")` | |
 
 ### 生態系

@@ -180,8 +180,13 @@ impl ExceptionFilter for PlainTextErrors {
     }
 }
 
-fn plain_text(err: &HttpError, _: &RouteContext) -> Response {
-    (err.status(), format!("error: {}", err.message())).into_response()
+#[derive(Injectable)]
+pub struct PlainText;
+
+impl ErrorRenderer for PlainText {
+    fn render(&self, err: &HttpError, _: Option<&RouteContext>) -> Response {
+        (err.status(), format!("error: {}", err.message())).into_response()
+    }
 }
 
 #[derive(Injectable)]
@@ -318,8 +323,43 @@ pub struct NotesModule;
 #[module(controllers = [StampController], providers = [Stamp])]
 pub struct StampModule;
 
-#[module(imports = [ConfigModule, NotesModule, StampModule])]
+#[module(imports = [ConfigModule, NotesModule, StampModule, LayeredModule])]
 pub struct AppModule;
+
+// --- `layers` and `extend`: what `#[module]` has no option of its own for --------------------
+
+async fn tag_module(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert("x-module-layer", HeaderValue::from_static("layered"));
+    response
+}
+
+#[controller("/layered")]
+pub struct LayeredController;
+
+#[routes]
+impl LayeredController {
+    #[get("/")]
+    fn layered(&self) -> &'static str {
+        "layered"
+    }
+}
+
+/// Called last by the generated `define`: any `ModuleDef` call, here a mount.
+fn legacy_routes(m: &mut ModuleDef) {
+    m.mount_router(
+        "/legacy",
+        axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" })),
+    );
+}
+
+#[module(
+    controllers = [LayeredController],
+    layers = [axum::middleware::map_response(tag_module)],
+    extend = legacy_routes,
+)]
+pub struct LayeredModule;
 
 // --- tests ---------------------------------------------------------------------------------
 
@@ -346,9 +386,38 @@ fn the_macro_built_graph_is_valid() {
 }
 
 #[tokio::test]
+async fn modules_take_layers_and_extend_their_definition() {
+    let router = Hornero::new(AppModule).build().await.unwrap().router();
+
+    // The layer wraps the module's own routes, mounts included, and nothing else.
+    let (status, headers, body) = call(
+        &router,
+        request("GET", "/layered").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "layered"));
+    assert_eq!(headers["x-module-layer"], "layered");
+
+    let (status, headers, body) = call(
+        &router,
+        request("GET", "/legacy/ping").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "pong"));
+    assert_eq!(headers["x-module-layer"], "layered");
+
+    let (_, headers, _) = call(
+        &router,
+        request("GET", "/stamp").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert!(headers.get("x-module-layer").is_none());
+}
+
+#[tokio::test]
 async fn macro_built_application_serves_requests() {
     let app = Hornero::new(AppModule)
-        .error_renderer(plain_text)
+        .error_renderer::<PlainText>()
         .build()
         .await
         .unwrap();

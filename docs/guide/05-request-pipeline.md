@@ -1,13 +1,13 @@
 # 5. Request pipeline：guard、interceptor、filter、middleware
 
-hornero 有四種可注入的 enhancer，加上錯誤 renderer 與 tower layer。enhancer 都可以有依賴，也都會在啟動時驗證。
+hornero 有四種可注入的 enhancer，加上錯誤 renderer 與 tower layer。enhancer 與 renderer 都是 provider，可以有依賴，也都會在啟動時驗證。
 
 | 元件 | 知道是哪條路由嗎 | 用途 |
 |---|---|---|
 | **Guard** | 是 | 決定 request 能不能進到 handler（驗證身分、權限、功能開關） |
 | **Interceptor** | 是 | 包住 handler：計時、log、快取、修改回應 |
 | **Exception filter** | 是 | 依型別把 domain error 轉成 `HttpError`（狀態碼與訊息） |
-| **Renderer** | 是 | 統一錯誤格式：一個函式，渲染路由上的每一個錯誤 |
+| **Renderer** | 路由的錯誤知道；404、405、panic、關機的 503 不屬於任何路由 | 統一錯誤格式：渲染 hornero 回應的每一個錯誤 |
 | **Middleware** | 否 | 需要 DI、但與路由無關的處理（API key、request id、租戶解析） |
 | **tower layer** | 否 | 不需要 DI 的通用處理（trace、CORS、壓縮、timeout），可直接使用整個 tower-http 生態系 |
 
@@ -17,12 +17,12 @@ hornero 有四種可注入的 enhancer，加上錯誤 renderer 與 tower layer�
 
 ```text
 5xx log                                         最外層，依最終回應記錄
-全域 middleware      Hornero::middleware            包住所有路由與 404 fallback
+全域 middleware      Hornero::middleware、AppMiddleware  包住所有路由與 404 fallback
 全域 tower layer     Hornero::layer
-CatchPanicLayer                                 panic → 500 problem+json
+CatchPanicLayer                                 panic → 500，由 renderer 渲染
   模組 middleware    #[module(middlewares = [..])]  只包住該模組的路由與 mount
   模組 tower layer   ModuleDef::layer
-    renderer         Hornero::error_renderer        路由的錯誤在這裡變成回應
+    renderer         Hornero::error_renderer::<R>()  路由的錯誤在這裡變成回應
     guards           global → controller → handler
     interceptors     global ⊃ controller ⊃ handler
     extractors → handler
@@ -36,7 +36,7 @@ middleware 與 tower layer 是 axum 的 layer，處理的是回應。從 rendere
 
 - **interceptor 收到錯誤本身**：`next.handle(req).await` 回傳 `Result<Response, HttpError>`，`Err` 已經過 filter 轉換，原始錯誤仍是它的 source。
 - **guard 的錯誤也經過 filter 與 renderer**，但 interceptor 在 guard 裡面，所以被 guard 擋下的 request 不會經過 interceptor。要記錄每一個 request，請用 `TraceLayer` 或 middleware。
-- **method 不符的 405 不會執行任何 guard、interceptor、filter 或 renderer**：405 以 problem+json 回應並保留 `Allow` header。
+- **method 不符的 405 不會執行任何 guard、interceptor 或 filter**：它不屬於任何路由，由 renderer 以 `route = None` 渲染，並保留 axum 設定的 `Allow` header。
 - **middleware 不知道路由**：它在路由比對前後都看不到 controller 或 handler 的資訊。需要路由資訊時，請用 guard 或 interceptor。它看到的是渲染好的回應，背後的錯誤用 `HttpError::in_response(&response)` 讀取。
 
 ## Guard
@@ -182,6 +182,8 @@ assert_eq!(client.delete("/accounts/carol").bearer("admin-token").await.text(), 
 | 全部路由，在啟動時設定 | `Hornero::new(AppModule).guard::<AuthGuard>()` |
 
 guard 依序執行：global、controller、handler，第一個回傳錯誤的 guard 會中止後續流程。global guard 裡，`Hornero::guard` 註冊的先執行，接著是模組宣告的 `AppGuard`：被 import 的模組先於 import 它的模組。
+
+**同一個 enhancer 列兩次。** 同一份清單裡重複列出同一個 enhancer 是啟動錯誤 `duplicate enhancer`：`Hornero::guard::<G>()` 呼叫兩次、`#[guards(G, G)]`、一個模組的 `providers` 裡兩個 `AppGuard<G>`、`middlewares = [M, M]` 都是，interceptor、filter 與 middleware 也一樣。不同層級的清單可以列同一個 enhancer，而且每一層都會執行：controller 與它的 handler 都掛了 `RolesGuard` 時，它對那條路由執行兩次；`Hornero::guard::<G>()` 與模組的 `AppGuard<G>` 也各執行一次。
 
 hornero 解析 guard 實例的規則和一般依賴相同：如果 controller 所屬的模組看得到 `AuthGuard` provider（自己提供的，或 import 進來的 export），就使用那個實例。看不到時，hornero 會在該模組建立一個**私有的隱式實例**（和 Nest 的 `@UseGuards(X)` 相同），此時 guard 的依賴必須在該模組可見。global guard 則在註冊它的地方解析：`Hornero::guard` 在根模組，`AppGuard<G>` 在宣告它的模組，所以可以依賴那個模組沒有 export 的 provider。
 
@@ -388,7 +390,7 @@ Rust 沒有 exception。guard、interceptor、extractor 與 handler 用 `?` 拋�
 
 ## Renderer
 
-整個應用的錯誤格式是一個函式 `fn(&HttpError, &RouteContext) -> Response`，用 `Hornero::error_renderer` 設定；沒有設定時渲染成 problem+json。它渲染路由上的每一個錯誤，包括 guard、interceptor、extractor 與 handler 的錯誤，以及 axum extractor 的 rejection。收到的是 filter 轉換之後的錯誤：
+整個應用的錯誤格式是一個實作 `ErrorRenderer` 的 provider，用 `Hornero::error_renderer::<R>()` 註冊，在根模組解析；沒有註冊時渲染成 problem+json。它渲染 hornero 回應的每一個錯誤：路由上 guard、interceptor、extractor 與 handler 的錯誤、axum extractor 的 rejection，以及不屬於任何路由的 404、405、panic 與關機逾時的 503。收到的是 filter 轉換之後的錯誤；`route` 是回應它的路由，後面那四種是 `None`：
 
 ```rust
 use hornero::axum::http::header::CONTENT_TYPE;
@@ -396,11 +398,18 @@ use hornero::prelude::*;
 use serde_json::json;
 
 /// 在預設的 problem document 上補上出錯的路由
-fn problem(err: &HttpError, ctx: &RouteContext) -> Response {
-    let mut problem = err.to_problem();
-    problem["instance"] = json!(ctx.path());
-    problem["handler"] = json!(format!("{}::{}", ctx.controller(), ctx.handler()));
-    (err.status(), [(CONTENT_TYPE, "application/problem+json")], problem.to_string()).into_response()
+#[derive(Injectable)]
+struct ProblemWithRoute;
+
+impl ErrorRenderer for ProblemWithRoute {
+    fn render(&self, err: &HttpError, route: Option<&RouteContext>) -> Response {
+        let mut problem = err.to_problem();
+        if let Some(route) = route {
+            problem["instance"] = json!(route.path());
+            problem["handler"] = json!(format!("{}::{}", route.controller(), route.handler()));
+        }
+        (err.status(), [(CONTENT_TYPE, "application/problem+json")], problem.to_string()).into_response()
+    }
 }
 
 #[controller("/orders")]
@@ -419,7 +428,7 @@ struct AppModule;
 
 # #[tokio::main(flavor = "current_thread")]
 # async fn main() {
-let hornero = Hornero::new(AppModule).error_renderer(problem);
+let hornero = Hornero::new(AppModule).error_renderer::<ProblemWithRoute>();
 
 let app = hornero_testing::TestApp::from_hornero(hornero).build().await.unwrap();
 let problem: serde_json::Value = app.client().get("/orders/7").await.json();
@@ -427,10 +436,15 @@ assert_eq!(problem["status"], 404);
 assert_eq!(problem["detail"], "order 7 not found");
 assert_eq!(problem["instance"], "/orders/{id}");
 assert_eq!(problem["handler"], "OrderController::find");
+
+// 沒有路由的 404 也是同一個格式，只是沒有 instance
+let problem: serde_json::Value = app.client().get("/nowhere").await.json();
+assert_eq!(problem["status"], 404);
+assert!(problem.get("instance").is_none());
 # }
 ```
 
-renderer 不必複製 `err.headers()`：hornero 會把錯誤攜帶的 header（例如 401 預設的 `WWW-Authenticate: Bearer`）加在它的回應上，並把錯誤附在回應的 extensions，讓 middleware 與 5xx log 讀取。不經過路由的回應（404 fallback、405、panic）不套用 renderer，見 [錯誤回應的流向](08-errors.md#錯誤回應的流向)。
+renderer 不必複製 `err.headers()`：hornero 會把錯誤攜帶的 header（例如 401 預設的 `WWW-Authenticate: Bearer`）加在它的回應上（405 的 `Allow` 則由 axum 在渲染之後加上），並把錯誤附在回應的 extensions，讓 middleware 與 5xx log 讀取。middleware 自己產生的回應不是 `HttpError`，不經過 renderer，見 [錯誤回應的流向](08-errors.md#錯誤回應的流向)。renderer 也負責 panic 的 500，所以它自己不能 panic。
 
 ## Middleware
 
@@ -492,8 +506,48 @@ assert_eq!(app.client().get("/ping").await.header("x-powered-by"), Some("hornero
 ```
 
 - **模組 middleware**（`middlewares = [..]` 或 `m.middleware::<M>()`）只包住該模組的 controller 與 mount 的路由，包括 mount 在非 `/` 前綴（例如 `/admin`）的 router 自己的 fallback。交給應用 fallback 的 request（掛在 `/` 的 router 的 fallback，或 hornero 的 404）不經過任何模組的 middleware，即使那個 router 是該模組掛的。
-- **全域 middleware**（`Hornero::middleware::<M>()`）包住所有路由，包括 404 fallback。
+- **全域 middleware** 包住所有路由，包括 404 fallback。有兩種註冊方式：在啟動時用 `Hornero::middleware::<M>()`（在根模組解析），或在模組的 `providers` 放 `AppMiddleware<M>`（在宣告的模組解析，可以依賴該模組沒有 export 的 provider；相當於 Nest 模組 `configure` 裡的 `consumer.apply(M).forRoutes('*')`）。順序和 `AppGuard` 相同：`Hornero` 上註冊的在最外層，接著是模組宣告的，被 import 的模組在 import 它的模組外層。
 - middleware 看到的是渲染好的回應。路由的錯誤留在回應的 extensions 上，用 `HttpError::in_response(&response)` 讀取，例如依錯誤記錄 metric，或依 request 改寫錯誤的呈現方式（見 [依 request 資料呈現錯誤](06-scopes.md#依-request-資料呈現錯誤)）。
+
+模組宣告的全域 middleware：
+
+```rust
+use hornero::axum::extract::Request;
+use hornero::axum::http::HeaderValue;
+use hornero::axum::middleware::Next;
+use hornero::prelude::*;
+
+/// 只在 TenantModule 裡可見
+struct TenantName(&'static str);
+
+#[derive(Injectable)]
+struct TenantHeader {
+    tenant: Arc<TenantName>,
+}
+
+impl Middleware for TenantHeader {
+    async fn handle(&self, req: Request, next: Next) -> Response {
+        let mut response = next.run(req).await;
+        response
+            .headers_mut()
+            .insert("x-tenant", HeaderValue::from_static(self.tenant.0));
+        response
+    }
+}
+
+#[module(providers = [value(TenantName("acme")), AppMiddleware<TenantHeader>])]
+struct TenantModule;
+
+#[module(imports = [TenantModule])]
+struct AppModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let app = hornero_testing::TestApp::new(AppModule).build().await.unwrap();
+// 包住整個應用：沒有路由符合的 404 也經過它
+assert_eq!(app.client().get("/nowhere").await.header("x-tenant"), Some("acme"));
+# }
+```
 
 ## tower layer
 
@@ -527,6 +581,6 @@ let _hornero = Hornero::new(AppModule)
 | 依路由 metadata 決定行為（快取、權限、速率） | Guard 或 Interceptor |
 | 計時、log handler 名稱、修改回應或錯誤 | Interceptor |
 | 把 domain error 轉成狀態碼 | Exception filter |
-| 統一錯誤格式 | Renderer（`Hornero::error_renderer`） |
+| 統一錯誤格式 | Renderer（`Hornero::error_renderer::<R>()`） |
 | 需要依賴、與路由無關（API key 驗證、租戶解析） | Middleware |
 | 通用 HTTP 處理（trace、CORS、壓縮、timeout） | tower layer |

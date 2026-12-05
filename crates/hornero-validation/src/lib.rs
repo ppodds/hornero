@@ -17,8 +17,12 @@
 //! `::garde` paths.
 //!
 //! Failures become a 422 `HttpError` listing every field error; malformed input (bad JSON, a
-//! missing query parameter) becomes an `HttpError` with the extractor's status. Both render as
-//! problem+json and reach exception filters like any other error.
+//! missing query parameter) becomes an `HttpError` with the extractor's status, read with
+//! [`HttpError::from_rejection`] as hornero reads any handler parameter's rejection. Both are
+//! answers: they render through the application's error renderer (problem+json by default), and
+//! exception filters do not see them. An inner extractor that rejects with an `HttpError` gives
+//! that error as is, as it would as a handler parameter: a domain error it raised (with `?` or
+//! `HttpError::raise`) still reaches the exception filter for its type.
 
 #![warn(missing_docs)]
 
@@ -126,15 +130,11 @@ where
     })
 }
 
-/// Re-renders an axum rejection (plain text) as an `HttpError`, so every client error looks alike.
+/// Reads the inner extractor's rejection as hornero reads a handler parameter's: the `HttpError`
+/// it carries, else its status, text and headers; a response that is not an error stays as is.
 async fn reject(rejection: Response) -> Response {
-    let status = rejection.status();
-    let message = match axum::body::to_bytes(rejection.into_body(), 64 * 1024).await {
-        Ok(bytes) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).into_owned(),
-        _ => status
-            .canonical_reason()
-            .unwrap_or("invalid request")
-            .to_owned(),
-    };
-    HttpError::new(status, message).into_response()
+    match HttpError::from_rejection(rejection).await {
+        Ok(err) => err.into_response(),
+        Err(answer) => answer,
+    }
 }

@@ -220,7 +220,8 @@ fn expect_no_args(attr: &Attribute) -> syn::Result<()> {
 
 // --- `#[derive(Injectable)]` -----------------------------------------------------------------
 
-/// `Injectable::describe`, recording the type's `ApiSecurity` scheme if it has one.
+/// `Injectable::describe`, recording the type's `ApiSecurity` scheme and `ApiErrors` responses
+/// if it has them.
 pub(crate) fn describe() -> TokenStream {
     if !enabled() {
         return TokenStream::new();
@@ -229,8 +230,11 @@ pub(crate) fn describe() -> TokenStream {
     quote! {
         fn describe(meta: &mut ::hornero::Metadata) {
             #[allow(unused_imports)]
-            use #private::{NoSecurityProbe as _, SecurityProbe as _};
-            (&&#private::Probe::<Self>::new()).describe_into(meta);
+            use #private::{
+                ErrorsProbe as _, NoErrorsProbe as _, NoSecurityProbe as _, SecurityProbe as _,
+            };
+            (&&#private::Probe::<Self>::new()).describe_security_into(meta);
+            (&&#private::Probe::<Self>::new()).describe_errors_into(meta);
         }
     }
 }

@@ -75,7 +75,7 @@ fn dependency_graph_is_valid() {
 | | |
 |---|---|
 | [Getting started](docs/guide/01-getting-started.md) | Build your first API in ten minutes |
-| [Guide](docs/guide/README.md) | 15 chapters: providers, modules, controllers, testing, databases, and migrating from NestJS |
+| [Guide](docs/guide/README.md) | 16 chapters: providers, modules, controllers, testing, databases, migrating from NestJS, and OpenAPI |
 | [API reference](docs/api/README.md) | Every public type, method and macro syntax, per crate |
 | [Recipes](docs/guide/14-recipes.md) | tracing, CORS, request ids, background jobs, embedding an existing axum app, … |
 

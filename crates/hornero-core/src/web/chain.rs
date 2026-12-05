@@ -2,7 +2,7 @@
 //!
 //! guards → interceptors → extractors → handler, each returning `Result`, so an error stays an
 //! [`HttpError`] value from the stage that raises it to the exception filters. It becomes a
-//! response once, at the end, through the renderer.
+//! response once, at the end, through the [renderer](super::renderer).
 
 use std::sync::Arc;
 
@@ -10,20 +10,17 @@ use axum::extract::Request;
 use axum::response::Response;
 use axum::routing::{MethodFilter, MethodRouter, on};
 
-use super::extractor::RouteExtractors;
 use super::filter::ErasedFilter;
 use super::guard::{ErasedGuard, GuardContext};
 use super::interceptor::{CallHandler, ErasedInterceptor};
+use super::renderer::{self, SharedRenderer};
 use super::route::RouteContext;
-use crate::error::{ErrorExtension, HttpError};
+use crate::error::HttpError;
 use crate::util::BoxFuture;
 
 /// A handler with its parameters extracted, as the innermost stage.
 pub(crate) type Endpoint =
     Arc<dyn Fn(Request) -> BoxFuture<'static, Result<Response, HttpError>> + Send + Sync>;
-
-/// Renders every error a route answers with: the application's error format.
-pub type ErrorRenderer = fn(&HttpError, &RouteContext) -> Response;
 
 pub(crate) struct RouteChain {
     pub(crate) ctx: RouteContext,
@@ -31,8 +28,7 @@ pub(crate) struct RouteChain {
     pub(crate) interceptors: Vec<Arc<dyn ErasedInterceptor>>,
     /// Most specific first; the first one for the error's type maps it.
     pub(crate) filters: Vec<Arc<dyn ErasedFilter>>,
-    pub(crate) renderer: Option<ErrorRenderer>,
-    pub(crate) extractors: Option<RouteExtractors>,
+    pub(crate) renderer: SharedRenderer,
     pub(crate) endpoint: Endpoint,
 }
 
@@ -73,7 +69,7 @@ impl RouteChain {
     pub(crate) fn run_from(
         self: Arc<Self>,
         index: usize,
-        mut req: Request,
+        req: Request,
     ) -> BoxFuture<'static, Result<Response, HttpError>> {
         Box::pin(async move {
             let result = match self.interceptors.get(index) {
@@ -81,12 +77,7 @@ impl RouteChain {
                     let next = CallHandler::new(self.clone(), index + 1);
                     interceptor.intercept(&self.ctx, req, next).await
                 }
-                None => {
-                    if let Some(extractors) = &self.extractors {
-                        req.extensions_mut().insert(extractors.clone());
-                    }
-                    (self.endpoint)(req).await
-                }
+                None => (self.endpoint)(req).await,
             };
             // Mapped where it leaves a stage, so outer interceptors see the status the client gets.
             match result {
@@ -121,14 +112,6 @@ impl RouteChain {
     /// and for logging 5xx.
     async fn answer(&self, err: HttpError) -> Response {
         let err = self.map(err).await;
-        let mut response = match self.renderer {
-            Some(render) => render(&err, &self.ctx),
-            None => err.render(),
-        };
-        response.headers_mut().extend(err.headers().clone());
-        response
-            .extensions_mut()
-            .insert(ErrorExtension(Arc::new(err)));
-        response
+        renderer::respond(&*self.renderer, err, Some(&self.ctx))
     }
 }

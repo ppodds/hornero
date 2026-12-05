@@ -97,6 +97,30 @@ pub async fn charge() -> Result<(), BillingError> {
     Err(BillingError(GatewayTimeout))
 }
 
+/// A service written in the style of hornero's own factories and hooks: errors are boxed.
+pub async fn find_todo_boxed(id: u32) -> Result<&'static str, BoxError> {
+    Ok(find_todo(id).await?)
+}
+
+pub async fn charge_boxed() -> Result<(), BoxError> {
+    Ok(charge().await?)
+}
+
+/// A service that boxes its error type to keep its `Result` small.
+pub async fn find_todo_in_box(id: u32) -> Result<&'static str, Box<TodoError>> {
+    find_todo(id).await.map_err(Box::new)
+}
+
+/// An axum rejection that reached a service boxed: malformed JSON.
+pub async fn parse_boxed() -> Result<axum::Json<serde_json::Value>, BoxError> {
+    use axum::extract::FromRequest;
+    let request = axum::http::Request::builder()
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from("{"))
+        .expect("a valid request");
+    Ok(axum::Json::<serde_json::Value>::from_request(request, &()).await?)
+}
+
 impl Controller for DomainController {
     fn routes(c: &mut ControllerDef<Self>) {
         c.prefix("/domain").filter::<FmtErrorFilter>();
@@ -112,6 +136,41 @@ impl Controller for DomainController {
             charge().await?;
             Ok::<_, HttpError>("charged")
         });
+        // Boxed errors cannot use `?`: `raise` sends them to the filters all the same.
+        c.get(
+            "/boxed-todos/{id}",
+            "boxed_todo",
+            |_: Arc<Self>, Path(id): Path<u32>| async move {
+                let title = find_todo_boxed(id).await.map_err(HttpError::raise)?;
+                Ok::<_, HttpError>(title)
+            },
+        );
+        // A typed box, with `?` and with `raise`: the filter for the type inside it maps it.
+        c.get(
+            "/typed-box-todos/{id}",
+            "typed_box_todo",
+            |_: Arc<Self>, Path(id): Path<u32>| async move {
+                let title = find_todo_in_box(id).await?;
+                Ok::<_, HttpError>(title)
+            },
+        );
+        c.get(
+            "/raised-typed-box-todos/{id}",
+            "raised_typed_box_todo",
+            |_: Arc<Self>, Path(id): Path<u32>| async move {
+                let title = find_todo_in_box(id).await.map_err(HttpError::raise)?;
+                Ok::<_, HttpError>(title)
+            },
+        );
+        c.get("/boxed-billing", "boxed_billing", |_: Arc<Self>| async {
+            charge_boxed().await.map_err(HttpError::raise)?;
+            Ok::<_, HttpError>("charged")
+        });
+        c.get(
+            "/boxed-rejection",
+            "boxed_rejection",
+            |_: Arc<Self>| async { parse_boxed().await.map_err(HttpError::raise) },
+        );
         // A raised error with a header around it, which the filter's answer keeps.
         c.get(
             "/signed-out-todo",

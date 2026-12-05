@@ -8,11 +8,12 @@ use super::service::TodoService;
 use crate::auth::{AuthGuard, AuthUser, Roles, RolesGuard};
 
 /// Handlers raise `TodoError` with `?`; `TodoErrorFilter` maps it to a status, and every error
-/// renders through the application's format, `common::problem`.
+/// renders through the application's format, `common::ProblemWithRoute`.
 ///
 /// The OpenAPI document (`/docs`) is inferred from these signatures: `Path`, `Json` and `Valid`
 /// arguments, `Json` and `Result` return types, and doc comments. `#[api_response]` adds what the
-/// signatures cannot say, such as a 201 or the 404 that `TodoErrorFilter` produces.
+/// signatures cannot say, such as a 201; the 404 comes from `TodoErrorFilter`, which implements
+/// `ApiErrors`.
 #[controller("/todos")]
 #[guards(AuthGuard)]
 #[filters(TodoErrorFilter)]
@@ -31,7 +32,6 @@ impl TodoController {
 
     /// Finds one todo.
     #[get("/{id}")]
-    #[api_response(404, description = "No todo has this id")]
     async fn find_one(&self, Path(id): Path<i32>) -> Result<Json<Todo>, HttpError> {
         Ok(Json(self.todos.get(id).await?))
     }
@@ -50,7 +50,6 @@ impl TodoController {
 
     /// Renames a todo or marks it done.
     #[patch("/{id}")]
-    #[api_response(404, description = "No todo has this id")]
     async fn update(
         &self,
         user: AuthUser,
@@ -66,7 +65,6 @@ impl TodoController {
     #[meta(Roles(&["admin"]))]
     #[api_response(204)]
     #[api_response(403, description = "The caller is not an admin")]
-    #[api_response(404, description = "No todo has this id")]
     async fn remove(&self, user: AuthUser, Path(id): Path<i32>) -> Result<StatusCode, HttpError> {
         self.todos.delete(id, &user.name).await?;
         Ok(StatusCode::NO_CONTENT)

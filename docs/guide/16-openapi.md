@@ -145,7 +145,7 @@ body 與參數的型別這樣對應到 schema：
 沒有寫 `body` 的 `#[api_response]` 依狀態碼決定 body：
 
 - **2xx**（204 除外）沿用從回傳型別推導的 body，所以 `#[api_response(201)]` 就足以把 `(StatusCode, Json<Todo>)` 說清楚。
-- **4xx、5xx** 是 hornero 的錯誤格式：`application/problem+json` 的 `ProblemDetails` schema（見 [錯誤處理](08-errors.md)）。用 `Hornero::error_renderer` 換掉格式時，文件推導不出新的格式，請用 `.modify` 改寫錯誤回應的 media type 與 schema。
+- **4xx、5xx** 是 hornero 的錯誤格式：`application/problem+json` 的 `ProblemDetails` schema（見 [錯誤處理](08-errors.md)）。exception filter 產生的狀態碼可以不寫，見 [錯誤回應：從 exception filter 推導](#錯誤回應從-exception-filter-推導)。用 `Hornero::error_renderer::<R>()` 換掉格式時，文件推導不出新的格式，請用 `.modify` 改寫錯誤回應的 media type 與 schema。
 - 只要宣告了任何 2xx，就不會再自動加上 200。
 - `description` 預設是狀態碼的標準說明，例如 `Not Found`。
 
@@ -290,6 +290,85 @@ assert_eq!(doc["components"]["securitySchemes"]["bearer"]["bearerFormat"], "JWT"
 - `SecurityScheme` 提供 `bearer()`、`bearer_jwt()`、`basic()`、`api_key_header(name)`、`api_key_query(name)`、`api_key_cookie(name)`；OAuth2 這類較複雜的 scheme，從 utoipa 的 `SecurityScheme` 轉換即可。
 
 guard 的 scheme 是 `#[derive(Injectable)]` 記錄下來的：開啟 `openapi` feature 時，derive 會在 [`Injectable::describe`](../api/hornero-core.md#trait-injectable) 裡檢查型別是否實作了 `ApiSecurity`。手寫 `Injectable` 的 guard 要自己呼叫 `hornero::openapi::describe_security::<Self>(meta)`，見 [API 參考](../api/hornero-openapi.md#describe_security)。
+
+## 錯誤回應：從 exception filter 推導
+
+domain error 變成哪個狀態碼是 [exception filter](08-errors.md#domain-error) 決定的，所以文件也從 filter 推導。替 filter 實作 `ApiErrors`，它會被試到的每一條路由（handler 或 controller 上的 `#[filters]`、全域的 `Hornero::filter`、模組的 `AppFilter`）都會列出這些回應，body 是 `ProblemDetails`。不必在每個 handler 上重複 `#[api_response(404)]`：
+
+```rust
+use hornero::openapi::{ApiErrors, OpenApiConfig, document};
+use hornero::prelude::*;
+use hornero::RouteInfo;
+
+#[derive(Debug)]
+enum OrderError {
+    Missing(u64),
+}
+
+impl std::fmt::Display for OrderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OrderError::Missing(id) => write!(f, "order {id} does not exist"),
+        }
+    }
+}
+
+impl std::error::Error for OrderError {}
+
+#[derive(Injectable)]
+struct OrderErrorFilter;
+
+impl ExceptionFilter for OrderErrorFilter {
+    type Error = OrderError;
+
+    async fn catch(&self, err: &OrderError, _: &RouteContext) -> HttpError {
+        match err {
+            OrderError::Missing(id) => HttpError::not_found(format!("order {id} not found")),
+        }
+    }
+}
+
+impl ApiErrors for OrderErrorFilter {
+    fn responses() -> Vec<(u16, &'static str)> {
+        vec![(404, "No order has this id")]
+    }
+
+    // 只有用 id 查詢的路由會拋出 Missing
+    fn applies(route: &RouteInfo) -> bool {
+        route.path().ends_with("/{id}")
+    }
+}
+
+#[controller("/orders")]
+#[filters(OrderErrorFilter)]
+struct OrderController;
+
+#[routes]
+impl OrderController {
+    #[get("/")]
+    async fn list(&self) -> &'static str {
+        "[]"
+    }
+
+    #[get("/{id}")]
+    async fn find(&self, Path(id): Path<u64>) -> Result<String, HttpError> {
+        Err(OrderError::Missing(id))?
+    }
+}
+
+#[module(controllers = [OrderController])]
+struct AppModule;
+
+let doc = document(&Hornero::new(AppModule).routes().unwrap(), &OpenApiConfig::new("Orders", "1.0"));
+let doc = serde_json::to_value(&doc).unwrap();
+assert_eq!(doc["paths"]["/orders/{id}"]["get"]["responses"]["404"]["description"], "No order has this id");
+assert!(doc["paths"]["/orders"]["get"]["responses"]["404"].is_null());
+```
+
+- 路由自己的 `#[api_response]`（handler 或 controller 上的）優先：同一個狀態碼以它為準。
+- 一條路由有好幾個 filter 列出同一個狀態碼時，以先被試到的為準（handler、controller、全域，見 [`RouteInfo::filters`](../api/hornero-core.md#routesrouteinfo-與-enhancerinfo)）。
+- hornero 不知道哪條路由會拋出 filter 的錯誤型別，所以預設每條會試到這個 filter 的路由都列出它的回應；全域 filter 尤其如此。用 `applies(route)` 縮小範圍，和 `ApiSecurity::required` 一樣。
+- 和 `ApiSecurity` 一樣由 `#[derive(Injectable)]` 記錄；手寫 `Injectable` 的 filter 呼叫 `hornero::openapi::describe_errors::<Self>(meta)`。
 
 ## 推導不出來的時候
 

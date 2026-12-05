@@ -45,8 +45,11 @@ where E: FromRequestParts<S> + Validated, <E::Target as Validate>::Context: Defa
 | 狀況 | 回應 |
 |---|---|
 | 驗證失敗 | `422 Unprocessable Entity`，`detail` 為 `validation failed`，`errors` 列出每個欄位錯誤 |
-| 內層 extractor 拒絕（JSON 格式錯誤、缺少 query 參數…） | 原本的狀態碼（400、415、422…），`detail` 為 axum 的錯誤訊息 |
+| 內層 extractor 拒絕（JSON 格式錯誤、缺少 query 參數…） | 原本的狀態碼（400、415、422…），`detail` 為 axum 的錯誤訊息，rejection 的 header 保留 |
+| 內層 extractor 以 `HttpError` 拒絕（`Rejection = HttpError` 的自訂 extractor） | 那個 `HttpError` 本身：狀態碼、訊息、細節與 header 都不變；它以 `?` 或 `raise` 拋出的 domain error 和當 handler 參數時一樣交給 exception filter |
+| 內層 extractor 的 rejection 不是錯誤狀態（例如 `Redirect`） | 原樣送出 |
 
+內層的 rejection 以 [`HttpError::from_rejection`](hornero-core.md#httperror) 讀取，和 hornero 讀取 handler 參數的 rejection 是同一段邏輯。
 兩者都是 `HttpError`：在 controller 路由上由應用的 [renderer](hornero-core.md#errorrenderer) 渲染（預設 problem+json），在 mount 的 axum router 裡渲染成 problem+json。`errors` 的每一筆是 `{ "path": "...", "message": "..." }`，巢狀欄位的 path 像 `address.city` 或 `tags[0]`。
 
 ---

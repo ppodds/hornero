@@ -1,0 +1,5 @@
+error: `layers` is given twice; list every item in one `layers = [..]`
+ --> tests/ui/repeated_module_option.rs:4:23
+  |
+4 | #[module(layers = [], layers = [])]
+  |                       ^^^^^^

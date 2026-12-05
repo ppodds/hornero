@@ -15,10 +15,10 @@ use axum::routing::get as axum_get;
 use common::domain::DomainApp;
 use common::{get, send};
 use hornero_core::{
-    AppFilter, AppGuard, AppInterceptor, BoxError, CallHandler, Controller, ControllerDef,
-    ExceptionFilter, Extracted, Extractor, Guard, GuardContext, Hornero, HttpError, Identity,
-    Injectable, Interceptor, Key, Lifecycle, LifecycleFn, Middleware, Module, ModuleDef, Problem,
-    ProviderDef, Resolver, RouteContext, Scope, Shutdown, hooks,
+    AppFilter, AppGuard, AppInterceptor, AppMiddleware, BoxError, CallHandler, Controller,
+    ControllerDef, ErrorRenderer, ExceptionFilter, Extracted, Extractor, Guard, GuardContext,
+    Hornero, HttpError, Identity, Injectable, Interceptor, Key, Lifecycle, LifecycleFn, Middleware,
+    Module, ModuleDef, Problem, ProviderDef, Resolver, RouteContext, Scope, Shutdown, hooks,
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,18 +33,21 @@ macro_rules! unit_injectable {
     )+};
 }
 
+unit_injectable!(Plain, GlobalFormat);
+
 /// Renders errors as their bare message, so assertions read the text.
-fn plain(err: &HttpError, _: &RouteContext) -> Response {
-    (err.status(), err.message().to_owned()).into_response()
+impl ErrorRenderer for Plain {
+    fn render(&self, err: &HttpError, _: Option<&RouteContext>) -> Response {
+        (err.status(), err.message().to_owned()).into_response()
+    }
 }
 
 /// Renders errors as `global: <message> at <route>`.
-fn global_format(err: &HttpError, ctx: &RouteContext) -> Response {
-    (
-        err.status(),
-        format!("global: {} at {}", err.message(), ctx.path()),
-    )
-        .into_response()
+impl ErrorRenderer for GlobalFormat {
+    fn render(&self, err: &HttpError, route: Option<&RouteContext>) -> Response {
+        let at = route.map_or("no route", RouteContext::path);
+        (err.status(), format!("global: {} at {at}", err.message())).into_response()
+    }
 }
 
 /// A domain error the tests raise with `?`.
@@ -273,6 +276,130 @@ async fn a_405_is_problem_json_with_an_allow_header() {
         assert!(allow.contains("GET") && allow.contains("POST"), "{allow}");
         assert_eq!(res.json()["status"], 405);
     }
+}
+
+#[tokio::test]
+async fn the_renderer_formats_the_answers_no_route_gives_too() {
+    let router = Hornero::new(MethodsModule)
+        .error_renderer::<GlobalFormat>()
+        .build()
+        .await
+        .unwrap()
+        .router();
+    let res = get(&router, "/nowhere").await;
+    assert_eq!(
+        (res.status, res.body.as_str()),
+        (
+            StatusCode::NOT_FOUND,
+            "global: no route matches the request at no route"
+        )
+    );
+    let res = send(&router, Request::put("/first").body(Body::empty()).unwrap()).await;
+    assert_eq!(
+        (res.status, res.body.as_str()),
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "global: method not allowed for this route at no route"
+        )
+    );
+    // hornero still adds the error's headers: axum's `Allow` survives the renderer.
+    assert!(res.headers["allow"].to_str().unwrap().contains("GET"));
+    // A route's own errors carry the route.
+    let res = send(&router, Request::post("/last").body(Body::empty()).unwrap()).await;
+    assert_eq!(res.body, "global: deny guard ran at /last");
+
+    let router = Hornero::new(TodoModule)
+        .error_renderer::<GlobalFormat>()
+        .build()
+        .await
+        .unwrap()
+        .router();
+    let res = get(&router, "/todos/panic").await;
+    assert_eq!(
+        (res.status, res.body.as_str()),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "global: internal server error at no route"
+        )
+    );
+}
+
+/// Whether the client may see an error's message; a provider of the root module.
+struct ShowDetails(bool);
+
+/// Renders the message only when `ShowDetails` says so.
+struct Guarded {
+    show: Arc<ShowDetails>,
+}
+
+impl Injectable for Guarded {
+    fn dependencies() -> Vec<Key> {
+        vec![Key::of::<ShowDetails>()]
+    }
+    async fn construct(r: &Resolver) -> Result<Self, BoxError> {
+        Ok(Guarded {
+            show: r.get::<ShowDetails>()?,
+        })
+    }
+}
+
+impl ErrorRenderer for Guarded {
+    fn render(&self, err: &HttpError, _: Option<&RouteContext>) -> Response {
+        let detail = if self.show.0 { err.message() } else { "hidden" };
+        (err.status(), detail.to_owned()).into_response()
+    }
+}
+
+#[tokio::test]
+async fn the_renderer_is_a_provider_resolved_in_the_root_module() {
+    struct App;
+    impl Module for App {
+        fn define(&self, m: &mut ModuleDef) {
+            m.provide_value(ShowDetails(false)).import(TodoModule);
+        }
+    }
+    let router = Hornero::new(App)
+        .error_renderer::<Guarded>()
+        .build()
+        .await
+        .unwrap()
+        .router();
+    assert_eq!(get(&router, "/nowhere").await.body, "hidden");
+    assert_eq!(get(&router, "/todos/99").await.body, "hidden");
+
+    // Like any provider, its dependencies must be visible from the root module.
+    let err = Hornero::new(TodoModule)
+        .error_renderer::<Guarded>()
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(err.problems(), [Problem::MissingDependency { dependency, .. }] if dependency == "ShowDetails"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_renderer_can_be_overridden() {
+    let router = Hornero::new(TodoModule)
+        .error_renderer::<GlobalFormat>()
+        .override_error_renderer::<GlobalFormat>(Plain)
+        .build()
+        .await
+        .unwrap()
+        .router();
+    assert_eq!(
+        get(&router, "/nowhere").await.body,
+        "no route matches the request"
+    );
+
+    let err = Hornero::new(TodoModule)
+        .override_error_renderer::<GlobalFormat>(Plain)
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(err.problems(), [Problem::UnusedOverride { provider }] if provider == "GlobalFormat"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -605,7 +732,7 @@ impl Interceptor for UserErrors {
 async fn interceptors_render_errors_from_what_guards_wrote() {
     let router = Hornero::new(BusyModule)
         .interceptor::<UserErrors>()
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -621,7 +748,7 @@ async fn interceptors_render_errors_from_what_guards_wrote() {
 async fn the_renderer_sees_what_interceptors_made_of_the_error() {
     let router = Hornero::new(BusyModule)
         .interceptor::<UserErrors>()
-        .error_renderer(global_format)
+        .error_renderer::<GlobalFormat>()
         .build()
         .await
         .unwrap()
@@ -718,7 +845,7 @@ async fn the_most_specific_filter_handles_errors() {
     }
     let router = Hornero::new(App)
         .filter::<GlobalFilter>()
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -747,7 +874,7 @@ async fn the_renderer_formats_guard_rejections() {
         }
     }
     let router = Hornero::new(App)
-        .error_renderer(global_format)
+        .error_renderer::<GlobalFormat>()
         .build()
         .await
         .unwrap()
@@ -801,6 +928,50 @@ async fn filters_catch_domain_errors_raised_with_the_question_mark() {
     assert!(!res.body.contains("4242"));
 }
 
+#[tokio::test]
+async fn raised_boxed_errors_reach_the_filter_for_the_type_inside_the_box() {
+    let router = Hornero::new(DomainApp)
+        .filter::<common::domain::TodoErrorFilter>()
+        .build()
+        .await
+        .unwrap()
+        .router();
+
+    // `raise` sends the `TodoError` inside the `BoxError` to its filter, like `?` would.
+    let res = get(&router, "/domain/boxed-todos/7").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let problem: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+    assert_eq!(problem["detail"], "todo 7 not found");
+
+    // So does a `Box<TodoError>`, with `?` and with `raise`.
+    for path in [
+        "/domain/typed-box-todos/7",
+        "/domain/raised-typed-box-todos/7",
+    ] {
+        let res = get(&router, path).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{path}");
+        let problem: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(problem["detail"], "todo 7 not found", "{path}");
+    }
+
+    // Caught by nobody: the default 500, without the source's details.
+    let res = get(&router, "/domain/boxed-billing").await;
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!res.body.contains("4242"));
+
+    // An axum rejection in a box keeps its status and is an answer.
+    let res = get(&router, "/domain/boxed-rejection").await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    let problem: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to parse the request body as JSON"),
+        "{problem}"
+    );
+}
+
 unit_injectable!(TeapotTodos);
 
 impl ExceptionFilter for TeapotTodos {
@@ -850,14 +1021,18 @@ impl ExceptionFilter for RethrowingBilling {
     }
 }
 
+unit_injectable!(BillingCause);
+
 /// Renders the status, and whether the error is still the `BillingError` the handler raised.
-fn billing_cause(err: &HttpError, _: &RouteContext) -> Response {
-    let billing = err.is::<common::domain::BillingError>();
-    (
-        err.status(),
-        format!("{} billing={billing}", err.status().as_u16()),
-    )
-        .into_response()
+impl ErrorRenderer for BillingCause {
+    fn render(&self, err: &HttpError, _: Option<&RouteContext>) -> Response {
+        let billing = err.is::<common::domain::BillingError>();
+        (
+            err.status(),
+            format!("{} billing={billing}", err.status().as_u16()),
+        )
+            .into_response()
+    }
 }
 
 #[tokio::test]
@@ -868,7 +1043,7 @@ async fn a_filters_answer_is_final_and_keeps_the_original_error() {
         .interceptor::<SeenError>()
         .filter::<RethrowingBilling>()
         .filter::<common::domain::TodoErrorFilter>()
-        .error_renderer(billing_cause)
+        .error_renderer::<BillingCause>()
         .build()
         .await
         .unwrap()
@@ -943,7 +1118,7 @@ async fn middleware_reads_the_error_behind_every_route_error() {
     let router = Hornero::new(DomainApp)
         .middleware::<ErrorStatus>()
         .filter::<common::domain::TodoErrorFilter>()
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -962,7 +1137,7 @@ async fn middleware_reads_the_error_behind_every_route_error() {
 #[tokio::test]
 async fn the_renderer_keeps_the_headers_an_error_carries() {
     let router = Hornero::new(BusyModule)
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -1154,7 +1329,7 @@ async fn axum_rejections_are_errors_the_renderer_formats() {
         }
     }
     let router = Hornero::new(App)
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -1278,7 +1453,7 @@ async fn errors_keep_what_a_tuple_adds_around_them() {
         }
     }
     let router = Hornero::new(App)
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -1425,7 +1600,7 @@ fn authorized(uri: &str) -> Request<Body> {
 async fn modules_declare_global_enhancers_with_app_tokens() {
     let router = Hornero::new(GuardedApp)
         .guard::<BuilderGuard>()
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -1451,7 +1626,7 @@ async fn modules_declare_global_enhancers_with_app_tokens() {
 async fn filters_registered_on_hornero_are_tried_before_module_declared_ones() {
     let router = Hornero::new(GuardedApp)
         .filter::<GlobalFilter>()
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()
@@ -1485,7 +1660,7 @@ fn module_declared_global_enhancers_are_validated_where_they_are_declared() {
     }
     let err = Hornero::new(Twice).validate().unwrap_err();
     assert!(
-        matches!(&err.problems()[0], Problem::DuplicateProvider { provider, .. } if provider == "AppGuard<RootGuard>"),
+        matches!(err.problems(), [Problem::DuplicateEnhancer { enhancer, list }] if enhancer == "AppGuard<RootGuard>" && list == "the providers of Twice"),
         "{err}"
     );
 
@@ -1501,6 +1676,82 @@ fn module_declared_global_enhancers_are_validated_where_they_are_declared() {
         matches!(&err.problems()[0], Problem::MissingDependency { dependency, .. } if dependency == "TokenStore"),
         "{err}"
     );
+}
+
+unit_injectable!(TwiceGuardedController, TwiceGuardedRoute);
+
+impl Controller for TwiceGuardedController {
+    fn routes(c: &mut ControllerDef<Self>) {
+        c.prefix("/twice").guard::<RootGuard>().guard::<RootGuard>();
+        c.get("/", "find", |_: Arc<Self>| async { "found" });
+    }
+}
+
+impl Controller for TwiceGuardedRoute {
+    fn routes(c: &mut ControllerDef<Self>) {
+        c.prefix("/route");
+        c.get("/", "find", |_: Arc<Self>| async { "found" })
+            .filter::<ModuleFilter>()
+            .interceptor::<AppHeader>()
+            .filter::<ModuleFilter>()
+            .filter::<ModuleFilter>();
+    }
+}
+
+#[test]
+fn an_enhancer_listed_twice_in_one_list_is_a_bootstrap_error() {
+    struct App;
+    impl Module for App {
+        fn define(&self, m: &mut ModuleDef) {
+            m.controller::<TwiceGuardedController>()
+                .controller::<TwiceGuardedRoute>()
+                .middleware::<ErrorStatus>()
+                .middleware::<ErrorStatus>()
+                .provide::<AppInterceptor<AppHeader>>()
+                .provide::<AppInterceptor<AppHeader>>()
+                .provide::<AppInterceptor<AppHeader>>();
+        }
+    }
+    let err = Hornero::new(App)
+        .guard::<BuilderGuard>()
+        .guard::<RootGuard>()
+        .guard::<BuilderGuard>()
+        .validate()
+        .unwrap_err();
+    assert_eq!(err.problems().len(), 5, "{err}");
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[tokio::test]
+async fn an_enhancer_on_a_controller_and_its_handler_runs_at_both_levels() {
+    // Lists at different levels may repeat each other, on purpose.
+    unit_injectable!(Repeated);
+    impl Controller for Repeated {
+        fn routes(c: &mut ControllerDef<Self>) {
+            c.guard::<RootGuard>();
+            c.get(
+                "/repeated",
+                "find",
+                |_: Arc<Self>, Extension(trail): Extension<GuardTrail>| async move {
+                    trail.0.join(",")
+                },
+            )
+            .guard::<RootGuard>();
+        }
+    }
+    struct App;
+    impl Module for App {
+        fn define(&self, m: &mut ModuleDef) {
+            m.controller::<Repeated>().provide::<AppGuard<RootGuard>>();
+        }
+    }
+    let router = Hornero::new(App)
+        .guard::<RootGuard>()
+        .build()
+        .await
+        .unwrap()
+        .router();
+    assert_eq!(get(&router, "/repeated").await.body, "root,root,root,root");
 }
 
 #[test]
@@ -1601,6 +1852,229 @@ async fn module_middleware_only_wraps_its_own_controllers() {
     let unwrapped = get(&router, "/todos/1").await;
     assert!(unwrapped.headers.get("x-banner").is_none());
     assert!(unwrapped.headers.get("x-layer").is_none());
+}
+
+unit_injectable!(ProbeController);
+
+impl Controller for ProbeController {
+    fn routes(c: &mut ControllerDef<Self>) {
+        c.prefix("/probe");
+        c.head("/", "head", |_: Arc<Self>| async { [("x-probe", "head")] });
+        c.options("/", "options", |_: Arc<Self>| async {
+            [("allow", "HEAD, OPTIONS")]
+        });
+    }
+}
+
+#[tokio::test]
+async fn head_and_options_routes_have_shorthands() {
+    struct App;
+    impl Module for App {
+        fn define(&self, m: &mut ModuleDef) {
+            m.controller::<ProbeController>();
+        }
+    }
+    let app = Hornero::new(App).build().await.unwrap();
+    let methods: Vec<String> = app
+        .routes()
+        .iter()
+        .map(|route| route.method().to_string())
+        .collect();
+    assert_eq!(methods, ["HEAD", "OPTIONS"]);
+    let router = app.router();
+    let res = send(
+        &router,
+        Request::head("/probe").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(res.headers["x-probe"], "head");
+    let res = send(
+        &router,
+        Request::options("/probe").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(res.headers["allow"], "HEAD, OPTIONS");
+}
+
+/// Replaces `BannerMiddleware` in tests: no dependencies.
+struct FakeBanner;
+
+impl Middleware for FakeBanner {
+    async fn handle(&self, req: Request, next: Next) -> Response {
+        let mut response = next.run(req).await;
+        response
+            .headers_mut()
+            .insert("x-banner", HeaderValue::from_static("fake"));
+        response
+    }
+}
+
+#[tokio::test]
+async fn middleware_can_be_overridden_wherever_it_is_registered() {
+    // Neither module provides `Banner`: the replacement does not need it.
+    struct ModuleWide;
+    impl Module for ModuleWide {
+        fn define(&self, m: &mut ModuleDef) {
+            m.middleware::<BannerMiddleware>()
+                .controller::<PlainController>();
+        }
+    }
+    let router = Hornero::new(ModuleWide)
+        .override_middleware::<BannerMiddleware>(FakeBanner)
+        .build()
+        .await
+        .unwrap()
+        .router();
+    assert_eq!(get(&router, "/plain").await.headers["x-banner"], "fake");
+
+    struct Bare;
+    impl Module for Bare {
+        fn define(&self, m: &mut ModuleDef) {
+            m.controller::<PlainController>();
+        }
+    }
+    let router = Hornero::new(Bare)
+        .middleware::<BannerMiddleware>()
+        .override_middleware::<BannerMiddleware>(FakeBanner)
+        .build()
+        .await
+        .unwrap()
+        .router();
+    // Global middleware covers the 404 fallback too.
+    assert_eq!(get(&router, "/nowhere").await.headers["x-banner"], "fake");
+
+    struct Declared;
+    impl Module for Declared {
+        fn define(&self, m: &mut ModuleDef) {
+            m.provide::<AppMiddleware<BannerMiddleware>>();
+        }
+    }
+    let router = Hornero::new(Declared)
+        .override_middleware::<BannerMiddleware>(FakeBanner)
+        .build()
+        .await
+        .unwrap()
+        .router();
+    assert_eq!(get(&router, "/nowhere").await.headers["x-banner"], "fake");
+
+    // An override for middleware nothing uses is reported like any other.
+    let err = Hornero::new(Bare)
+        .override_middleware::<BannerMiddleware>(FakeBanner)
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(err.problems(), [Problem::UnusedOverride { provider }] if provider == "BannerMiddleware"),
+        "{err}"
+    );
+}
+
+/// The tag a module's `TrailMiddleware` adds; private to that module.
+struct TrailTag(&'static str);
+
+/// Prepends its module's tag to `x-trail`, so the outermost middleware comes first.
+struct TrailMiddleware(Arc<TrailTag>);
+
+impl Injectable for TrailMiddleware {
+    fn dependencies() -> Vec<Key> {
+        vec![Key::of::<TrailTag>()]
+    }
+    async fn construct(r: &Resolver) -> Result<Self, BoxError> {
+        Ok(TrailMiddleware(r.get()?))
+    }
+}
+
+fn prepend_trail(response: &mut Response, tag: &str) {
+    let trail = match response.headers().get("x-trail") {
+        Some(inner) => format!("{tag},{}", inner.to_str().unwrap()),
+        None => tag.to_owned(),
+    };
+    response
+        .headers_mut()
+        .insert("x-trail", HeaderValue::from_str(&trail).unwrap());
+}
+
+impl Middleware for TrailMiddleware {
+    async fn handle(&self, req: Request, next: Next) -> Response {
+        let mut response = next.run(req).await;
+        prepend_trail(&mut response, self.0.0);
+        response
+    }
+}
+
+unit_injectable!(OuterTrail);
+
+impl Middleware for OuterTrail {
+    async fn handle(&self, req: Request, next: Next) -> Response {
+        let mut response = next.run(req).await;
+        prepend_trail(&mut response, "hornero");
+        response
+    }
+}
+
+/// Declares `AppMiddleware<TrailMiddleware>` with a tag nobody else sees.
+struct LeafTrail;
+impl Module for LeafTrail {
+    fn define(&self, m: &mut ModuleDef) {
+        m.provide_value(TrailTag("leaf"))
+            .provide::<AppMiddleware<TrailMiddleware>>();
+    }
+}
+
+struct RootTrail;
+impl Module for RootTrail {
+    fn define(&self, m: &mut ModuleDef) {
+        m.import(LeafTrail)
+            .controller::<PlainController>()
+            .provide_value(TrailTag("root"))
+            .provide::<AppMiddleware<TrailMiddleware>>();
+    }
+}
+
+#[tokio::test]
+async fn modules_declare_global_middleware_with_app_middleware() {
+    let router = Hornero::new(RootTrail)
+        .middleware::<OuterTrail>()
+        .build()
+        .await
+        .unwrap()
+        .router();
+    // `Hornero` middleware outermost, then imported modules, then the modules importing them; each
+    // resolved where it is declared, with that module's private tag.
+    assert_eq!(
+        get(&router, "/plain").await.headers["x-trail"],
+        "hornero,leaf,root"
+    );
+    // Around the whole application, the 404 fallback included.
+    assert_eq!(
+        get(&router, "/nowhere").await.headers["x-trail"],
+        "hornero,leaf,root"
+    );
+}
+
+#[test]
+fn instances_of_one_module_type_cannot_declare_one_global_middleware() {
+    struct Tenant(&'static str);
+    impl Module for Tenant {
+        fn define(&self, m: &mut ModuleDef) {
+            m.provide_value(TrailTag(self.0))
+                .provide::<AppMiddleware<TrailMiddleware>>();
+        }
+
+        fn identity(&self) -> Identity {
+            Identity::Instance
+        }
+    }
+    struct App;
+    impl Module for App {
+        fn define(&self, m: &mut ModuleDef) {
+            m.import(Tenant("a")).import(Tenant("b"));
+        }
+    }
+    let err = Hornero::new(App).validate().unwrap_err();
+    assert!(
+        matches!(err.problems(), [Problem::DuplicateGlobalEnhancer { enhancer, .. }] if enhancer == "AppMiddleware<TrailMiddleware>"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -2560,12 +3034,19 @@ async fn a_global_middleware_stuck_before_next_is_cancelled_before_the_hooks() {
     }
     let app = Hornero::new(App)
         .middleware::<Stall>()
+        .error_renderer::<GlobalFormat>()
         .shutdown_timeout(std::time::Duration::from_millis(100))
         .build()
         .await
         .unwrap();
     let responses = shut_down_with_requests_in_flight(app, &["/anything"], &STARTED).await;
     assert!(responses[0].starts_with("HTTP/1.1 503"), "{}", responses[0]);
+    // Answered outside the router, in the application's format all the same.
+    assert!(
+        responses[0].ends_with("global: the server is shutting down at no route"),
+        "{}",
+        responses[0]
+    );
     assert!(released_before_destroy());
 }
 
@@ -2692,6 +3173,32 @@ async fn listen_closes_the_application_when_the_address_is_taken() {
     );
     // The application had started, so it is shut down again like a failed bootstrap.
     assert!(flag(&INIT));
+    assert!(flag(&DESTROYED) && flag(&SHUT_DOWN));
+    assert!(shutdown_triggered());
+}
+
+probe!(app_bind);
+
+#[tokio::test]
+async fn a_built_application_listening_closes_when_the_address_is_taken() {
+    use app_bind::*;
+    struct App;
+    impl Module for App {
+        fn define(&self, m: &mut ModuleDef) {
+            m.provide::<Pool>();
+        }
+    }
+    // The address comes after `build`, as when it is read from configuration.
+    let app = Hornero::new(App).build().await.unwrap();
+    assert!(flag(&INIT));
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err = app.listen(taken.local_addr().unwrap()).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::AddrInUse),
+        "{err}"
+    );
     assert!(flag(&DESTROYED) && flag(&SHUT_DOWN));
     assert!(shutdown_triggered());
 }
@@ -3473,7 +3980,7 @@ async fn extractors_run_after_guards_and_interceptors() {
 #[tokio::test]
 async fn extractor_rejections_reach_the_renderer() {
     let router = Hornero::new(StampedModule)
-        .error_renderer(plain)
+        .error_renderer::<Plain>()
         .build()
         .await
         .unwrap()

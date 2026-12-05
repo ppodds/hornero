@@ -4,8 +4,8 @@
 //! axum spawns a task per connection, which dropping the server future does not stop. `serve`
 //! gives each connection a child of one token instead ([`Cancellable`]): a request only waits on
 //! its own connection's token, so requests on different connections never contend for a lock.
-//! Inside the router, [`answer_cancelled`] turns a cancelled request into a problem+json 503 that
-//! still passes through the global layers; `Cancellable` cuts off response bodies still streaming
+//! Inside the router, [`answer_cancelled`] turns a cancelled request into a 503, in the
+//! application's error format, that still passes through the global layers; `Cancellable` cuts off response bodies still streaming
 //! and catches what runs outside the router's layer, such as a global middleware stuck before
 //! `next`.
 //!
@@ -23,11 +23,12 @@ use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use http_body::{Frame, SizeHint};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tower::Service;
 
+use super::renderer::{self, SharedRenderer};
 use crate::error::HttpError;
 
 /// The token of the connection a request arrived on, for [`answer_cancelled`].
@@ -38,12 +39,12 @@ struct ConnectionToken(Arc<CancellationToken>);
 #[derive(Clone)]
 struct ShuttingDown;
 
-fn shutting_down() -> Response {
-    let mut response = HttpError::new(
+fn shutting_down(renderer: &SharedRenderer) -> Response {
+    let err = HttpError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "the server is shutting down",
-    )
-    .into_response();
+    );
+    let mut response = renderer::respond(&**renderer, err, None);
     response.extensions_mut().insert(ShuttingDown);
     response
 }
@@ -51,16 +52,19 @@ fn shutting_down() -> Response {
 /// Answers a request with a 503 once its connection is cancelled. It sits inside the global layers
 /// and middleware, so the 503 passes through them (CORS, request ids) and is logged like any other
 /// 5xx. Requests that did not come through [`App::serve`](crate::App::serve) carry no token.
-pub(crate) fn answer_cancelled(router: Router) -> Router {
-    router.layer(from_fn(|req: Request, next: Next| async move {
-        let Some(ConnectionToken(token)) = req.extensions().get::<ConnectionToken>().cloned()
-        else {
-            return next.run(req).await;
-        };
-        token
-            .run_until_cancelled(next.run(req))
-            .await
-            .unwrap_or_else(shutting_down)
+pub(crate) fn answer_cancelled(router: Router, renderer: SharedRenderer) -> Router {
+    router.layer(from_fn(move |req: Request, next: Next| {
+        let renderer = renderer.clone();
+        async move {
+            let Some(ConnectionToken(token)) = req.extensions().get::<ConnectionToken>().cloned()
+            else {
+                return next.run(req).await;
+            };
+            token
+                .run_until_cancelled(next.run(req))
+                .await
+                .unwrap_or_else(|| shutting_down(&renderer))
+        }
     }))
 }
 
@@ -69,13 +73,15 @@ pub(crate) fn answer_cancelled(router: Router) -> Router {
 pub(crate) struct Cancellable<S> {
     inner: S,
     token: Arc<CancellationToken>,
+    renderer: SharedRenderer,
 }
 
 impl<S> Cancellable<S> {
-    pub(crate) fn new(inner: S, token: CancellationToken) -> Self {
+    pub(crate) fn new(inner: S, token: CancellationToken, renderer: SharedRenderer) -> Self {
         Self {
             inner,
             token: Arc::new(token),
+            renderer,
         }
     }
 }
@@ -98,12 +104,13 @@ where
             .insert(ConnectionToken(self.token.clone()));
         let response = self.inner.call(req);
         let token = self.token.clone();
+        let renderer = self.renderer.clone();
         Box::pin(async move {
             // `answer_cancelled` normally answers first, from inside the global layers.
             let response = match token.run_until_cancelled(response).await {
                 Some(Ok(response)) => response,
                 Some(Err(never)) => match never {},
-                None => shutting_down(),
+                None => shutting_down(&renderer),
             };
             if response.extensions().get::<ShuttingDown>().is_some() {
                 return Ok(response);

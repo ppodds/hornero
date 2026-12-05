@@ -37,6 +37,7 @@ use crate::web::guard::Guard;
 use crate::web::interceptor::Interceptor;
 use crate::web::middleware::Middleware;
 use crate::web::pipeline;
+use crate::web::renderer::{self, ErrorRenderer, ProblemJson, SharedRenderer};
 use crate::web::route::RouteContext;
 use crate::web::routes::Routes;
 
@@ -118,10 +119,12 @@ impl Hornero {
         self
     }
 
-    /// The application's error format: renders every error a route answers with, after exception
-    /// filters mapped it. Without one, errors render as problem+json.
-    pub fn error_renderer(mut self, renderer: crate::web::chain::ErrorRenderer) -> Self {
-        self.global.renderer = Some(renderer);
+    /// The application's error format, resolved in the root module: renders every error hornero
+    /// answers with, after exception filters mapped it, including the 404, 405, panic and
+    /// shutdown answers no route gives. Without one, errors render as problem+json. A later call
+    /// replaces the earlier renderer.
+    pub fn error_renderer<R: ErrorRenderer + Injectable>(mut self) -> Self {
+        self.global.renderer = Some(EnhancerRef::renderer::<R>());
         self
     }
 
@@ -133,7 +136,9 @@ impl Hornero {
         self
     }
 
-    /// A DI-aware middleware around the whole application, including the 404 fallback.
+    /// A DI-aware middleware around the whole application, including the 404 fallback, resolved
+    /// in the root module. Outside the middleware modules declare with
+    /// [`AppMiddleware`](crate::AppMiddleware); the first registered is the outermost.
     pub fn middleware<M: Middleware + Injectable>(mut self) -> Self {
         self.global.middlewares.push(EnhancerRef::middleware::<M>());
         self
@@ -191,6 +196,22 @@ impl Hornero {
     /// [`ExceptionFilter`]. It maps the errors of its own `Error` type.
     pub fn override_filter<F: 'static>(mut self, filter: impl ExceptionFilter) -> Self {
         self.overrides.push(enhancer::filter_override::<F>(filter));
+        self
+    }
+
+    /// Replaces every use of the middleware `M` with `middleware`, which may be any
+    /// [`Middleware`]: registered on `Hornero`, by a module, or with `AppMiddleware<M>`.
+    pub fn override_middleware<M: 'static>(mut self, middleware: impl Middleware) -> Self {
+        self.overrides
+            .push(enhancer::middleware_override::<M>(middleware));
+        self
+    }
+
+    /// Replaces the error renderer `R` registered with [`error_renderer`](Self::error_renderer)
+    /// with `renderer`, which may be any [`ErrorRenderer`].
+    pub fn override_error_renderer<R: 'static>(mut self, renderer: impl ErrorRenderer) -> Self {
+        self.overrides
+            .push(enhancer::renderer_override::<R>(renderer));
         self
     }
 
@@ -306,8 +327,10 @@ impl Hornero {
             }
         }
 
+        let renderer = app_renderer(&graph, &rt, &self.global);
         Ok(App {
             router,
+            renderer,
             rt,
             singletons,
             lifecycles,
@@ -317,41 +340,18 @@ impl Hornero {
         })
     }
 
-    /// Builds the application and serves it until SIGINT/SIGTERM or [`Shutdown::trigger`].
+    /// Builds the application and serves it on `addr` until SIGINT/SIGTERM or
+    /// [`Shutdown::trigger`]: [`build`](Self::build), then [`App::listen`], which closes the
+    /// application again when `addr` cannot be bound.
     ///
-    /// If `addr` cannot be bound, the application is closed again, running its shutdown hooks,
-    /// before the error is returned. It is an [`std::io::Error`] of the bind error's kind; if a
-    /// hook failed as well, its [`source`](std::error::Error::source) is the [`ShutdownError`].
-    ///
-    /// Binding comes after `build` on purpose: an open port would pass TCP health checks while
-    /// the application is still starting.
+    /// When the address is configuration, which only a built application can read, call
+    /// `build` and then [`App::listen`] yourself.
     pub async fn listen(self, addr: impl ToSocketAddrs) -> Result<(), BoxError> {
-        let app = self.build().await?;
-        let bound = async {
-            let listener = TcpListener::bind(addr).await?;
-            let address = listener.local_addr()?;
-            Ok::<_, std::io::Error>((listener, address))
-        };
-        match bound.await {
-            Ok((listener, address)) => {
-                tracing::info!(%address, "hornero is listening");
-                app.serve(listener).await
-            }
-            Err(err) => {
-                // `build` already ran the init hooks: undo them as a failed bootstrap would.
-                match app.close().await {
-                    Ok(()) => Err(err.into()),
-                    Err(cleanup) => {
-                        let kind = err.kind();
-                        Err(std::io::Error::new(kind, BindFailed { bind: err, cleanup }).into())
-                    }
-                }
-            }
-        }
+        self.build().await?.listen(addr).await
     }
 }
 
-/// A bind failure after which closing the application failed too. `listen` wraps it in an
+/// A bind failure after which closing the application failed too. [`App::listen`] wraps it in an
 /// `io::Error` of the bind error's kind, so callers matching on the kind still can.
 struct BindFailed {
     bind: std::io::Error,
@@ -376,9 +376,13 @@ impl std::error::Error for BindFailed {
     }
 }
 
-/// A bootstrapped application.
+/// A bootstrapped application: its init hooks have run. Serve it ([`listen`](Self::listen),
+/// [`serve`](Self::serve)) or [`close`](Self::close) it; dropping it skips the shutdown hooks.
+#[must_use = "an `App` runs its shutdown hooks only when served or closed"]
 pub struct App {
     router: Router,
+    /// For the 503 of a request `serve` cancels outside the router.
+    renderer: SharedRenderer,
     rt: Runtime,
     singletons: HashMap<Key, usize>,
     lifecycles: Vec<(Arc<str>, Arc<dyn ErasedLifecycle>)>,
@@ -405,8 +409,9 @@ impl App {
 
     /// Looks up a singleton by type: the one visible from the root module, or the only one.
     ///
-    /// This is a service locator, meant for tests and bootstrap code only; handlers and
-    /// providers should declare their dependencies instead.
+    /// This is a service locator, meant for tests and bootstrap code only (reading the listen
+    /// address from configuration, say); handlers and providers declare their dependencies
+    /// instead.
     pub fn get<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.singleton(Key::of::<T>())
     }
@@ -419,6 +424,38 @@ impl App {
     fn singleton<T: ?Sized + Send + Sync + 'static>(&self, key: Key) -> Option<Arc<T>> {
         let node = *self.singletons.get(&key)?;
         self.rt.singletons[node].get()?.downcast::<T>()
+    }
+
+    /// Binds `addr`, then [`serve`](Self::serve)s on it until SIGINT/SIGTERM or
+    /// [`Shutdown::trigger`]. Use it when the address is only known once the application is
+    /// built, read from configuration with [`get`](Self::get), say.
+    ///
+    /// If `addr` cannot be bound, the application is closed, running its shutdown hooks, before
+    /// the error is returned: the init hooks already ran, and what they started must not keep
+    /// running. The error is an [`std::io::Error`] of the bind error's kind; if a hook failed as
+    /// well, its [`source`](std::error::Error::source) is the [`ShutdownError`].
+    ///
+    /// Binding comes after the build on purpose: an open port would pass TCP health checks while
+    /// the application is still starting.
+    pub async fn listen(self, addr: impl ToSocketAddrs) -> Result<(), BoxError> {
+        let bound = async {
+            let listener = TcpListener::bind(addr).await?;
+            let address = listener.local_addr()?;
+            Ok::<_, std::io::Error>((listener, address))
+        };
+        match bound.await {
+            Ok((listener, address)) => {
+                tracing::info!(%address, "hornero is listening");
+                self.serve(listener).await
+            }
+            Err(err) => match self.close().await {
+                Ok(()) => Err(err.into()),
+                Err(cleanup) => {
+                    let kind = err.kind();
+                    Err(std::io::Error::new(kind, BindFailed { bind: err, cleanup }).into())
+                }
+            },
+        }
     }
 
     /// Serves on `listener` with graceful shutdown, then runs the shutdown hooks. Handlers can
@@ -443,11 +480,12 @@ impl App {
         // Each connection gets a child of `cancel` instead, fired below when waiting runs out.
         let cancel = CancellationToken::new();
         let connections = cancel.clone();
+        let renderer = self.renderer.clone();
         let make_service = MapResponse::new(
             self.router
                 .clone()
                 .into_make_service_with_connect_info::<SocketAddr>(),
-            move |service| Cancellable::new(service, connections.child_token()),
+            move |service| Cancellable::new(service, connections.child_token(), renderer.clone()),
         );
         let server = axum::serve(listener, make_service).with_graceful_shutdown(signal);
         let mut server = std::pin::pin!(server.into_future());
@@ -639,6 +677,14 @@ fn check_routes(graph: &Graph, prefix: &str) -> Result<(), BootError> {
     }
 }
 
+/// The application's error renderer: the one registered with `Hornero::error_renderer` (or its
+/// override), else problem+json.
+fn app_renderer(graph: &Graph, rt: &Runtime, global: &GlobalEnhancers) -> SharedRenderer {
+    slot_instances::<dyn ErrorRenderer>(graph, rt, tagged(graph.root, global.renderer.as_slice()))
+        .pop()
+        .unwrap_or_else(|| Arc::new(ProblemJson))
+}
+
 /// The instance bootstrap constructed for `node`.
 fn singleton(rt: &Runtime, node: usize) -> &Instance {
     rt.singletons[node]
@@ -701,6 +747,8 @@ fn assemble(
     let global_guards = globals(&global.guards, EnhancerKind::Guard);
     let global_interceptors = globals(&global.interceptors, EnhancerKind::Interceptor);
     let global_filters = globals(&global.filters, EnhancerKind::Filter);
+    let global_middlewares = globals(&global.middlewares, EnhancerKind::Middleware);
+    let renderer = rt.map(|rt| app_renderer(graph, rt, global));
 
     for module in 0..graph.modules.len() {
         let controllers = std::mem::take(&mut graph.modules[module].controllers);
@@ -766,12 +814,14 @@ fn assemble(
                             guards,
                             interceptors,
                             filters,
-                            renderer: global.renderer,
-                            extractors: (!extractors.is_empty())
-                                .then(|| RouteExtractors::new(extractors)),
-                            endpoint: (route.build)(singleton(rt, node)),
+                            renderer: renderer.clone().expect("built with a runtime"),
+                            endpoint: (route.build)(
+                                singleton(rt, node),
+                                &RouteExtractors::new(extractors),
+                            ),
                         };
-                        pipeline::with_problem_405(chain.into_method_router(filter))
+                        let renderer = chain.renderer.clone();
+                        pipeline::with_rendered_405(chain.into_method_router(filter), renderer)
                     }
                     // Dry run: nothing was constructed, and axum only looks at the path and method.
                     None => on(filter, || async {}),
@@ -814,22 +864,21 @@ fn assemble(
     }
 
     // The dry run stops at the route table: layers and the fallback cannot cause conflicts.
-    let Some(rt) = rt else {
+    let (Some(rt), Some(renderer)) = (rt, renderer) else {
         return app;
     };
     // Not the fallback `merge` kept: that is the last module router's, wrapped in that module's
     // layers, which would then run for every request no route matches.
-    app = app.fallback_service(pipeline::root_fallback(root_mounts));
+    app = app.fallback_service(pipeline::root_fallback(root_mounts, renderer.clone()));
     // Inside the global layers and middleware, so a panic's 500 still passes through them (CORS,
     // request ids, tracing), but outside routing and module layers so it covers the fallback too.
-    app = app.layer(CatchPanicLayer::custom(panic_response));
+    let panics = renderer.clone();
+    app = app.layer(CatchPanicLayer::custom(
+        move |panic: Box<dyn Any + Send + 'static>| panic_response(&*panics, panic),
+    ));
     // Likewise for the 503 of a request `serve` cancels at the shutdown timeout.
-    app = cancel::answer_cancelled(app);
-    app = apply_layers(
-        app,
-        layers,
-        slot_instances(graph, rt, tagged(root, &global.middlewares)),
-    );
+    app = cancel::answer_cancelled(app, renderer);
+    app = apply_layers(app, layers, slot_instances(graph, rt, global_middlewares));
     // Outermost, so every 5xx is logged exactly once.
     pipeline::log_server_errors(app)
 }
@@ -861,13 +910,12 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("unknown panic")
 }
 
-fn panic_response(panic: Box<dyn Any + Send + 'static>) -> Response {
-    HttpError::internal("internal server error")
-        .with_source(format!(
-            "handler panicked: {}",
-            panic_message(panic.as_ref())
-        ))
-        .into_response()
+fn panic_response(renderer: &dyn ErrorRenderer, panic: Box<dyn Any + Send + 'static>) -> Response {
+    let err = HttpError::internal("internal server error").with_source(format!(
+        "handler panicked: {}",
+        panic_message(panic.as_ref())
+    ));
+    renderer::respond(renderer, err, None)
 }
 
 #[cfg(test)]

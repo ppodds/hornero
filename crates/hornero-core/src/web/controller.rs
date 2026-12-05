@@ -6,6 +6,7 @@ use axum::routing::MethodFilter;
 
 use super::chain::Endpoint;
 use super::enhancer::EnhancerRef;
+use super::extractor::RouteExtractors;
 use super::filter::ExceptionFilter;
 use super::guard::Guard;
 use super::handler::RouteHandler;
@@ -61,8 +62,8 @@ pub struct ControllerDef<C> {
     _controller: PhantomData<fn() -> C>,
 }
 
-/// Builds the handler of a route from the controller instance.
-type BuildRoute = Box<dyn FnOnce(&Instance) -> Endpoint + Send>;
+/// Builds the handler of a route from the controller instance and the route's extractor slots.
+type BuildRoute = Box<dyn FnOnce(&Instance, &RouteExtractors) -> Endpoint + Send>;
 
 /// One route registered on a controller. Handler-level enhancers and metadata go here.
 pub struct RouteDef {
@@ -191,11 +192,11 @@ impl<C: Send + Sync + 'static> ControllerDef<C> {
             extractors: Vec::new(),
             meta: Metadata::default(),
             filter,
-            build: Box::new(move |controller| {
+            build: Box::new(move |controller, extractors| {
                 let this = controller
                     .downcast::<C>()
                     .expect("a controller's node holds the controller");
-                handler.into_endpoint(this)
+                handler.into_endpoint(this, extractors)
             }),
         };
         H::declare(&mut route);
@@ -266,6 +267,32 @@ impl<C: Send + Sync + 'static> ControllerDef<C> {
         H: RouteHandler<C, Args>,
     {
         self.route(Method::DELETE, path, name, handler)
+    }
+
+    /// Shorthand for [`route`](Self::route) with `HEAD`.
+    pub fn head<H, Args>(
+        &mut self,
+        path: impl Into<String>,
+        name: &'static str,
+        handler: H,
+    ) -> &mut RouteDef
+    where
+        H: RouteHandler<C, Args>,
+    {
+        self.route(Method::HEAD, path, name, handler)
+    }
+
+    /// Shorthand for [`route`](Self::route) with `OPTIONS`.
+    pub fn options<H, Args>(
+        &mut self,
+        path: impl Into<String>,
+        name: &'static str,
+        handler: H,
+    ) -> &mut RouteDef
+    where
+        H: RouteHandler<C, Args>,
+    {
+        self.route(Method::OPTIONS, path, name, handler)
     }
 }
 

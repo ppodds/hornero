@@ -13,8 +13,10 @@ hornero 是建立在 tokio + axum 0.8 之上的 Web framework，提供 NestJS �
 | [0003](adr/0003-strict-visibility.md) | 嚴格模組可見性：local > imports 的 exports > global |
 | [0004](adr/0004-no-axum-wrapping.md) | 不包裝 axum：handler 參數就是 extractor，任何 tower layer 直接可用（路由內的 pipeline 由 ADR-0008 修改） |
 | [0005](adr/0005-qualifiers.md) | 以 marker 型別作為 qualifier（`Pool@Primary`），並以 `Option<Arc<T>>` 表示可選依賴 |
+| [0006](adr/0006-openapi-inference.md) | OpenAPI 文件從路由表與 handler 簽名推導，屬性只補充推導不出來的部分 |
 | [0007](adr/0007-no-request-scope.md) | 移除 request scope：所有 provider 在啟動時建構，request 資料走 extractor |
 | [0008](adr/0008-route-pipeline.md) | 路由 pipeline 由 hornero 執行：錯誤以 `HttpError` 值傳遞，filter 依型別轉換，renderer 統一格式 |
+| [0009](adr/0009-injectable-error-renderer.md) | 錯誤 renderer 是可注入的 provider，也渲染 404、405、panic 與關機的 503 |
 
 ---
 
@@ -23,7 +25,7 @@ hornero 是建立在 tokio + axum 0.8 之上的 Web framework，提供 NestJS �
 1. **不包裝 axum。** facade 直接 re-export axum；框架只負責「組裝」。
 2. **DI 成本集中在啟動期。** 依賴邊在啟動時解析成具體 node，所有 provider 在 bind port 前建構完畢，request 期間不碰容器。
 3. **Fail fast，錯誤訊息要好。** 缺依賴、循環、不可見、歧義、scope 違規、路由衝突，全部在 bind port 前一次回報，並附修正提示。
-4. **漸進式。** 每個 macro 都只是公開 builder API 的語法糖。
+4. **漸進式。** 每個 macro 都只是公開 builder API 的語法糖。唯一的例外是 OpenAPI 推導：handler 簽名推導出的文件只有 `#[routes]` 產生（[ADR-0006](adr/0006-openapi-inference.md)），手寫路由用 `OpenApiConfig::modify` 補。
 5. **Types as tokens。** 沒有字串 token；同型別多實例用 qualifier 型別（`.qualified::<Replica>()`、`#[inject(qualifier = Replica)]`），或泛型 tag（`Db<Replica>`）、newtype。見 [ADR-0005](adr/0005-qualifiers.md)。
 
 ## 2. 漸進式採用
@@ -42,14 +44,16 @@ crates/
   hornero/              facade：re-export hornero-core、hornero-macros、axum、tower；prelude
   hornero-core/         DI 容器、模組系統、HTTP pipeline、lifecycle、錯誤型別
     src/di/          key、injectable、provider、module、graph（驗證）、runtime、resolver
-    src/web/         controller、handler、guard、interceptor、filter、middleware、enhancer、pipeline、route
+    src/web/         controller、handler、guard、interceptor、filter、middleware、enhancer、route、
+                     chain（路由內 pipeline）、extractor（Extractor 與 slot）、renderer（錯誤格式）、
+                     pipeline（405 / 404 / middleware layer）、routes（路由表）、cancel（關機時取消 request）
     src/app.rs       Hornero builder、App、路由組裝、graceful shutdown
   hornero-macros/       proc macros（展開成 hornero-core 的公開 API）
   hornero-testing/      TestApp、override_*、in-process TestClient
   hornero-config/       ConfigModule（figment：toml + env + defaults）
   hornero-validation/   Valid<E> extractor（garde）
   hornero-sea-orm/      SeaOrmModule、Db<Tag>
-  hornero-openapi/      OpenApiModule、document、ApiSecurity（utoipa + Swagger UI）
+  hornero-openapi/      OpenApiModule、document、ApiSecurity、ApiErrors（utoipa + Swagger UI）
 examples/todo/       完整範例 + e2e 測試
 docs/               指南與 API 參考（hornero-docs crate：程式碼區塊會被編譯，或與真實檔案比對，或附上不編譯的理由）
 ```
@@ -108,23 +112,23 @@ pub struct TodoModule;
 
 兩個可見來源都滿足 `AuthGuard` 時（例如同時 import 了兩個都 export 它的模組），和一般依賴一樣是 `AmbiguousDependency` 啟動錯誤，不會任選一個；模組 `exports` 轉出的型別有多個來源時也是，`export_module` 轉出的幾個模組提供不同實例時則是 `AmbiguousReexport`。
 
-slot 以 `Arc<dyn ErasedGuard>` 儲存，因此 `override_guard::<AuthGuard>(AllowAll)` 可以換成任何 `Guard` 實作，且原本 guard 的依賴不再需要。
+slot 以 `Arc<dyn ErasedGuard>` 儲存，因此 `override_guard::<AuthGuard>(AllowAll)` 可以換成任何 `Guard` 實作，且原本 guard 的依賴不再需要。interceptor、filter、extractor 與 middleware 也一樣（`override_interceptor`、`override_filter`、`override_extractor`、`override_middleware`）。
 
 ## 5. Scope 與 request 資料
 
 詳見 ADR-0007。摘要：
 
 - `Scope::{Singleton, Transient}`。scope 只決定實例數量：所有 provider 都在啟動時建構，request 期間不碰容器，handler 與 enhancer 直接持有 `Arc`。
-- 啟動期限制：有 lifecycle hooks 的 provider 與 controller 不得是 transient（`ScopeViolation`）。
+- 啟動期限制：有 lifecycle hooks 的 provider 與 controller 不得是 transient（`ScopeViolation`）。固定值（`ProviderDef::value`、`from_arc`）也不得是 transient：每個使用者都會共用那一個實例，與 transient 的意義相反，所以是 `InvalidProvider`（過去會默默共用，屬於破壞性變更），要每次建立新實例請用 factory。
 - 沒有 request scope。request 資料放在 request 的 extensions：guard、interceptor 與 middleware 寫入，handler 用 extractor 讀取，再用參數傳給 service。
-- handler 的 state 是 `()`，所以 axum extractor 拿不到 provider。需要依賴的工作寫成 `Extractor`：它是 provider，handler 用 `Extracted<E>` 參數取得結果。參數本身就是宣告：`RouteHandler` 在型別層分辨 axum extractor 與 `Extracted<E>`，路由據此建立 slot，手寫路由與 type alias 也一樣在啟動時驗證。slot 經由 request extensions 交給參數，所以 `Extracted<E>` 只能用在 controller handler。
+- handler 的 state 是 `()`，所以 axum extractor 拿不到 provider。需要依賴的工作寫成 `Extractor`：它是 provider，handler 用 `Extracted<E>` 參數取得結果。參數本身就是宣告：`RouteHandler` 在型別層分辨 axum extractor 與 `Extracted<E>`，路由據此建立 slot，手寫路由與 type alias 也一樣在啟動時驗證。組裝路由時，每個 `Extracted<E>` 參數直接拿到自己的 slot（`RouteHandler::into_endpoint` 把 route 的 slot 交給 `HandlerParam::slot`），request 期間不查表、不經過 extensions，符合 ADR-0001 的「啟動後沒有執行期查表」；也因此 `Extracted<E>` 只能用在 controller handler。
 - exception filter 與 renderer 在 request 被消耗之後才執行，只看得到錯誤與路由。依 request 呈現錯誤由 middleware（用 `HttpError::in_response` 取得錯誤）或 interceptor（收到錯誤本身）負責。
 
 ## 6. Request pipeline
 
 ```text
 request
-  → 全域 tower layers / DI middleware（Hornero::layer / Hornero::middleware）
+  → 全域 tower layers / DI middleware（Hornero::layer / Hornero::middleware / AppMiddleware）
   → 模組 tower layers / DI middleware（只包住該模組的 controller）
   → routing（axum：路徑比對、405）
   → RouteChain（hornero 執行，每一層回傳 Result<_, HttpError>）
@@ -133,30 +137,31 @@ request
       → extractors（≈ Nest 的 Pipe；Valid<Json<T>> 做驗證；Extracted<E> 注入 provider）
       → handler（&self + extractors）
       錯誤離開 handler / extractor / interceptor 時：exception filter 依 domain error 的型別轉換
-      最後：renderer（Hornero::error_renderer，預設 problem+json）把錯誤渲染一次
+      最後：renderer（Hornero::error_renderer::<R>()，預設 problem+json）把錯誤渲染一次
 ```
 
-routing 以外的部分是 tower layer 與 `axum::middleware::from_fn`。路由本身是一個 axum handler，裡面由 hornero 的 `RouteChain` 依序執行 guard、interceptor、extractor 與 handler（ADR-0008）：錯誤以 `HttpError` 值往外傳，在 renderer 才變成回應，所以 interceptor 拿得到錯誤本身，axum extractor 的 rejection 也走同一條路。`CatchPanicLayer` 在全域 middleware 與 tower layer 的內側、路由的外側作為保險（所以 panic 的 500 仍會經過 CORS、request id、trace 等全域處理，404 fallback 的 panic 也接得住），未匹配路由回 problem+json 404。應用的 fallback 只由全域 middleware 與 layer 包住，不經過任何模組的 middleware 或 layer：axum `merge` 留下的 fallback 是最後合併的模組的，帶著該模組的 layer，所以 hornero 另外組 fallback。掛在 `/` 的 router 自己的 fallback（例如 SPA 的 `index.html`）會被使用，只有 axum 空的 404 才換成 problem+json；這些 router 的路由在 fallback 裡一律回 404，免得全域 layer 在路由之後改寫路徑，繞過模組的 middleware 打到它們。mount 在非 `/` 前綴的 router 自己的 fallback 不在此列：axum `nest` 把它收在該前綴下，跟其他路由一樣經過模組的 middleware 與 layer。
+routing 以外的部分是 tower layer 與 `axum::middleware::from_fn`。路由本身是一個 axum handler，裡面由 hornero 的 `RouteChain` 依序執行 guard、interceptor、extractor 與 handler（ADR-0008）：錯誤以 `HttpError` 值往外傳，在 renderer 才變成回應，所以 interceptor 拿得到錯誤本身，axum extractor 的 rejection 也走同一條路。`CatchPanicLayer` 在全域 middleware 與 tower layer 的內側、路由的外側作為保險（所以 panic 的 500 仍會經過 CORS、request id、trace 等全域處理，404 fallback 的 panic 也接得住），未匹配路由回 404；兩者都由 renderer 渲染（ADR-0009）。應用的 fallback 只由全域 middleware 與 layer 包住，不經過任何模組的 middleware 或 layer：axum `merge` 留下的 fallback 是最後合併的模組的，帶著該模組的 layer，所以 hornero 另外組 fallback。掛在 `/` 的 router 自己的 fallback（例如 SPA 的 `index.html`）會被使用，只有 axum 空的 404 才換成 renderer 的 404；這些 router 的路由在 fallback 裡一律回 404，免得全域 layer 在路由之後改寫路徑，繞過模組的 middleware 打到它們。mount 在非 `/` 前綴的 router 自己的 fallback 不在此列：axum `nest` 把它收在該前綴下，跟其他路由一樣經過模組的 middleware 與 layer。
 
-`RouteChain` 以 `on(MethodFilter, ..)` 掛在該 route 註冊的 HTTP method 上：同一路徑上其他 method 的請求由 axum 回 405，不會執行任何 guard、interceptor、filter 或 renderer。405 同樣以 problem+json 回應，並保留 axum 設定的 `Allow` header。
+`RouteChain` 以 `on(MethodFilter, ..)` 掛在該 route 註冊的 HTTP method 上：同一路徑上其他 method 的請求由 axum 回 405，不會執行任何 guard、interceptor 或 filter。405 不屬於任何路由，由 renderer 以 `route = None` 渲染，並保留 axum 設定的 `Allow` header。
 
 | 抽象 | 簽名 | 說明 |
 |---|---|---|
 | `Guard` | `can_activate(&self, &mut GuardContext) -> Result<(), HttpError>` | 回傳 `Result` 而非 bool：自選 401/403；可寫入 `parts.extensions` |
 | `Interceptor` | `intercept(&self, &RouteContext, Request, CallHandler) -> Result<Response, HttpError>` | RxJS Observable 換成 async around-advice；`CallHandler::handle` 執行內層，錯誤以 `Err` 傳回（已經過 filter 轉換） |
 | `ExceptionFilter` | `type Error` 與 `catch(&self, &Self::Error, &RouteContext) -> HttpError` | Nest 的 `@Catch(Type)`：只收到 `?` 拋出、型別相符的 domain error，回傳 HTTP 錯誤；格式交給 renderer。看不到 request（它已被消耗） |
-| `ErrorRenderer` | `fn(&HttpError, &RouteContext) -> Response` | 應用的錯誤格式，`Hornero::error_renderer` 設定；渲染路由上的每一個錯誤 |
+| `ErrorRenderer` | `render(&self, &HttpError, Option<&RouteContext>) -> Response` | 應用的錯誤格式，`Hornero::error_renderer::<R>()` 註冊、在根模組解析；渲染 hornero 回應的每一個錯誤，不屬於任何路由的 404、405、panic 與 503 收到 `None`（ADR-0009） |
 | `Middleware` | `handle(&self, Request, Next) -> Response` | 需要 DI 時才用；否則直接用 tower layer |
 | `Extractor` | `extract(&self, &mut Parts) -> Result<Self::Output, HttpError>` | 需要 provider 的 extractor；handler 用 `Extracted<E>` 取得 `Output`，只有要求它的 handler 才執行 |
 
 `RouteContext::meta::<T>()` 提供型別化 metadata（handler 層覆蓋 controller 層），取代 `SetMetadata` + `Reflector` 的字串 key。
 
-**全域 enhancer 的兩種註冊方式。** `Hornero::guard::<G>()` 對應 `app.useGlobalGuards()`，在根模組解析。對應 `{ provide: APP_GUARD, useClass: G }` 的是模組 `providers` 裡的 token 型別 `AppGuard<G>`（以及 `AppInterceptor<I>`、`AppFilter<F>`），不另開 `#[module]` 選項：
+**全域 enhancer 的兩種註冊方式。** `Hornero::guard::<G>()` 對應 `app.useGlobalGuards()`，在根模組解析。對應 `{ provide: APP_GUARD, useClass: G }` 的是模組 `providers` 裡的 token 型別 `AppGuard<G>`（以及 `AppInterceptor<I>`、`AppFilter<F>`、`AppMiddleware<M>`），不另開 `#[module]` 選項。`AppMiddleware<M>` 對應 Nest 模組 `configure` 裡的 `consumer.apply(M).forRoutes('*')`：和 `Hornero::middleware` 一樣包住整個應用（含 404 fallback），與只包住該模組路由的 `ModuleDef::middleware` 不同。
 
-- Nest 靠 multi-provider 讓多個 `APP_GUARD` 共用一個 token；hornero 的 key 是型別，同一個 key 註冊兩次是 `DuplicateProvider`。把 guard 型別放進 token 的泛型參數，每個 `AppGuard<X>` 就是不同的 key，不需要 multi-provider。
-- `ModuleDef::provide` 接受 `T: Provide`：`impl<T: Injectable> Provide for T` 註冊 class provider，三個 token 各自有 `Provide` impl，把 enhancer 記到模組上。trait 與 token 都在 hornero-core，下游 crate 無法再為這些 token 實作 `Injectable`，所以兩組 impl 不會重疊。
+- Nest 靠 multi-provider 讓多個 `APP_GUARD` 共用一個 token；hornero 的 key 是型別。把 guard 型別放進 token 的泛型參數，每個 `AppGuard<X>` 就是不同的 key，不需要 multi-provider。
+- `ModuleDef::provide` 接受 `T: Provide`：`impl<T: Injectable> Provide for T` 註冊 class provider，四個 token 各自有 `Provide` impl，把 enhancer 記到模組上。trait 與 token 都在 hornero-core，下游 crate 無法再為這些 token 實作 `Injectable`，所以兩組 impl 不會重疊。
 - token 在宣告的模組解析（和 Nest 一樣，可以依賴該模組私有的 provider），解析規則與 `#[guards(G)]` 相同：模組看得到 `G` 就用那個實例，否則在該模組建立私有的隱式實例。
-- 順序：`Hornero` 上註冊的先，接著是模組宣告的，被 import 的模組先於 import 它的模組（模組樹的後序），同一模組依宣告順序。Nest 的 `APP_GUARD` 順序取決於模組初始化順序，hornero 把它固定下來。
+- 順序：`Hornero` 上註冊的先，接著是模組宣告的，被 import 的模組先於 import 它的模組（模組樹的後序），同一模組依宣告順序。middleware 也是：`Hornero::middleware` 在最外層，模組宣告的依後序由外往內。Nest 的 `APP_GUARD` 順序取決於模組初始化順序，hornero 把它固定下來。
+- 重複：同一份清單列了兩次同一個 enhancer 是 `DuplicateEnhancer` 啟動錯誤，不會默默執行兩次。清單指的是 `Hornero` 上同一種 enhancer（`Hornero::guard` 呼叫兩次）、一個 controller 或一個 handler 的 guard / interceptor / filter（`#[guards(G, G)]`）、一個模組的 middleware，以及一個模組 `providers` 裡的 token（兩個 `AppGuard<G>`）。不同層級的清單可以重複，每一層各執行一次：controller 與它的 handler 都掛了同一個 guard、`Hornero::guard::<G>()` 與 `AppGuard<G>`、不同模組型別各自宣告 `AppGuard<G>`（見 §4.2）。這些通常是刻意的，而且分散在不同地方，看得出來；同一份清單裡的重複則幾乎一定是筆誤。
 
 ## 7. 錯誤模型
 
@@ -166,11 +171,11 @@ routing 以外的部分是 tower layer 與 `axum::middleware::from_fn`。路由�
 - 拋出的錯誤交給 exception filter：filter 以 `type Error` 宣告型別（Nest 的 `@Catch(Type)`），hornero 用 `downcast_ref` 在 handler > controller > global 中找第一個相符的，`catch` 回傳 `HttpError`，原始錯誤仍是 source。錯誤離開 handler、extractor、interceptor 時就轉換，所以外層 interceptor 看到的是 client 會收到的狀態碼。
 - 沒有 filter 的拋出錯誤是框架內建的 catch-all：500，log 寫出型別與「add an ExceptionFilter for it to choose the status」（只開了 axum 的 `multipart` 時，改為提示開啟 hornero 的 `multipart` feature）。不在啟動時檢查每條路由是否有 filter。axum 預設 feature 的 rejection 型別（`JsonRejection` 等，以及組成它們的變體）與 `multipart` feature 下讀取 `Multipart` 的錯誤，經 `?` 轉換時保留原本的狀態碼。
 - 保留 `impl<E: Error> From<E> for HttpError`：它讓 `?` 能用在任何錯誤上，代價是使用者無法替自己的錯誤型別寫 `From<E> for HttpError`（E0119）；有了依型別選擇的 filter，就不需要那個 `From`。
-- 錯誤只渲染一次：`Hornero::error_renderer` 設定的 renderer，預設 RFC 9457 `application/problem+json`。hornero 接著加上錯誤攜帶的 header（`with_header` / `headers()`，`unauthorized()` 預設帶 `WWW-Authenticate: Bearer`），並把錯誤放進 response extensions，供 middleware（`HttpError::in_response`）與 5xx log 讀取。`with_details` 序列化失敗時 `details` 維持空，並以 `tracing::warn!` 記錄。
+- 錯誤只渲染一次：`Hornero::error_renderer::<R>()` 註冊的 renderer（可注入的 provider，在根模組解析），預設 RFC 9457 `application/problem+json`。hornero 接著加上錯誤攜帶的 header（`with_header` / `headers()`，`unauthorized()` 預設帶 `WWW-Authenticate: Bearer`），並把錯誤放進 response extensions，供 middleware（`HttpError::in_response`）與 5xx log 讀取。`with_details` 序列化失敗時 `details` 維持空，並以 `tracing::warn!` 記錄。
 - axum extractor 的 rejection 在 handler 參數處轉成 `HttpError`：帶有 `HttpError` 的回應（`Rejection = HttpError`、`hornero-validation` 的 `Valid`）取回原值；其他 4xx / 5xx 取狀態碼、body 文字與 header；非錯誤狀態（例如 `Redirect`）原樣送出。
 - handler 回傳的 `IntoResponse` 先渲染成回應，再從 extensions 取回 `HttpError`，所以回傳 `Result<_, HttpError>` 或自訂 `IntoResponse` 的錯誤都以值的形式交給 interceptor。
 - 5xx 的 log 寫在 router 最外層（所有全域 layer 之外），依**最終回應**決定：被 filter 轉成 4xx 的 domain error 不會留下 error log，panic 與沒被處理的錯誤各記錄一次。
-- renderer 只負責路由上的錯誤；404 fallback、405、panic、middleware 的錯誤與關機逾時的 503 維持 problem+json。
+- renderer 也渲染不屬於任何路由的錯誤：404 fallback、405、panic 與關機逾時的 503，`route` 是 `None`（ADR-0009）。middleware 自己產生的回應不經過 renderer。
 - 啟動錯誤是 `BootError`，一次列出所有問題，例如：
 
 ```text
@@ -192,8 +197,8 @@ failed to bootstrap application: 1 problem
 - `App::close()` 把 destroy / shutdown hook 的失敗收集成 `ShutdownError`，與啟動失敗的 `BootError` 分開。`serve` 為 handler 提供 `ConnectInfo<SocketAddr>`；`hornero-testing` 的 request 帶有 loopback 的 peer 位址（`TestRequest::peer_addr` 可改）。
 - `Drop` 不能 await，需要 I/O 的清理放在 hook 裡；內建可注入的 `Arc<Shutdown>`（包 `CancellationToken`）供背景任務監聽。
 - `App::serve` 處理 SIGINT/SIGTERM 與 `Shutdown::trigger()`：graceful shutdown 後執行 destroy hooks；即使某個 hook 失敗也會跑完其他 hook。
-- 等待進行中 request 有上限（`Hornero::shutdown_timeout`，預設 10 秒）：逾時或收到第二次 SIGINT/SIGTERM 就取消仍在執行的 request（還沒回應的 handler 被 drop、client 收到 503，仍在串流的 body 被切斷），等這些連線關閉（最多 1 秒）後照常執行 destroy hooks。axum 為每條連線 spawn 獨立的 task，只 drop serve 的 future 停不了它們，所以 `serve` 給每條連線一個共同 token 的 child token：request 只等自己連線的 token，不同連線的 request 不會搶同一把鎖。503 在全域 middleware 與 layer 的內側產生，所以和其他錯誤一樣帶著 CORS header、以 problem+json 回應、被 5xx log 記錄；卡在 `next` 之前的全域 middleware 由連線層再取消一次。限制：handler 自己 spawn 的 task（包括 upgrade 之後的 WebSocket 連線）不是 request，要自己監聽 `Shutdown`；不讀回應的 client 會讓 hyper 停止 poll body，這種連線在 1 秒後仍會留著，destroy hooks 照常執行。tokio 的訊號處理會取代預設的 Ctrl-C 終止行為，沒有這個機制時，一個卡住的 SSE 或慢 request 會讓第二次 Ctrl-C 也無效。
-- `listen` 在 `build` 之後才綁定位址，因為 port 一開就會通過 TCP health check。綁定失敗（例如 port 已被占用）時會先 `close`，執行關閉 hook，再回傳錯誤，init hook 啟動的東西不會遺留；關閉 hook 也失敗時，錯誤的 `source()` 是 `ShutdownError`。
+- 等待進行中 request 有上限（`Hornero::shutdown_timeout`，預設 10 秒）：逾時或收到第二次 SIGINT/SIGTERM 就取消仍在執行的 request（還沒回應的 handler 被 drop、client 收到 503，仍在串流的 body 被切斷），等這些連線關閉（最多 1 秒）後照常執行 destroy hooks。axum 為每條連線 spawn 獨立的 task，只 drop serve 的 future 停不了它們，所以 `serve` 給每條連線一個共同 token 的 child token：request 只等自己連線的 token，不同連線的 request 不會搶同一把鎖。503 在全域 middleware 與 layer 的內側產生，所以和其他錯誤一樣帶著 CORS header、由應用的 renderer 渲染、被 5xx log 記錄；卡在 `next` 之前的全域 middleware 由連線層再取消一次。限制：handler 自己 spawn 的 task（包括 upgrade 之後的 WebSocket 連線）不是 request，要自己監聽 `Shutdown`；不讀回應的 client 會讓 hyper 停止 poll body，這種連線在 1 秒後仍會留著，destroy hooks 照常執行。tokio 的訊號處理會取代預設的 Ctrl-C 終止行為，沒有這個機制時，一個卡住的 SSE 或慢 request 會讓第二次 Ctrl-C 也無效。
+- `listen` 在 `build` 之後才綁定位址，因為 port 一開就會通過 TCP health check。綁定與綁定失敗的清理在 `App::listen`：綁定失敗（例如 port 已被占用）時會先 `close`，執行關閉 hook，再回傳錯誤，init hook 啟動的東西不會遺留；關閉 hook 也失敗時，錯誤的 `source()` 是 `ShutdownError`。`Hornero::listen` 就是 `build` 加 `App::listen`；位址來自設定（build 之後才讀得到）的應用，自己 `build`、讀設定，再呼叫 `App::listen`，得到同樣的保證。`App` 標了 `#[must_use]`，提醒要 `listen`、`serve` 或 `close` 它。
 
 ## 9. 測試
 
@@ -212,7 +217,7 @@ let todo: Todo = app.client().with_bearer("t").post("/todos").json(&body).await
 ```
 
 - override 會取代該 key 的所有 provider，且原 provider 的依賴不再需要；同一個 key 有多個 override 時，最後註冊的生效，被取代的不算「沒用到」；註冊了卻沒用到的 override 是啟動錯誤。
-- `TestApp::get::<T>()` 是 service locator，只在測試開放。
+- `TestApp::get::<T>()` 與 `App::get::<T>()` 是 service locator，只用於測試與啟動程式碼（例如讀取要綁定的位址）；handler 與 provider 一律宣告依賴。
 - `#[test] fn graph() { hornero().validate().unwrap(); }` 不連資料庫、不建任何 provider，可以在 CI 擋下接線錯誤。路由衝突以 dry-run 組裝 router 檢查（controller 路由用佔位 handler，`mount_router` 用真正的 router，與 `build` 共用同一段組裝程式），所以 axum 會 panic 的衝突在 `validate()` 就找得到；只有需要 DI 的 `mount(..)` factory 要等到 `build`。axum 的 panic 以 `catch_unwind` 接住並轉成 `InvalidRoute`，預設的 panic hook 仍會把訊息印到 stderr（不為此替換全域 hook）。
 
 ## 10. 整合 crate
@@ -221,9 +226,9 @@ let todo: Todo = app.client().with_bearer("t").post("/todos").json(&body).await
 |---|---|---|
 | `hornero-config` | `ConfigModule::for_root(Source::new().toml(..).env("APP_")).load::<T>().section::<U>("key")` | `for_root` 在根模組註冊一次，預設 global；feature 模組用 `ConfigModule::for_feature().section::<T>(key)` 取自己的型別（非 global）；`__` 分隔巢狀 env key；設定錯誤是啟動錯誤 |
 | `hornero-validation` | `Valid<Json<T>>`、`Valid<Query<T>>`、`Valid<Form<T>>`、`Valid<Path<T>>` | garde derive 需要應用程式直接依賴 `garde` |
-| `hornero-sea-orm` | `SeaOrmModule::for_root(opts)` / `for_root_with(factory)` / `.tag::<Replica>()`，提供 `Arc<Db<Tag>>` | 預設 global；每個實例有唯一的模組 id，同一個 tag 註冊兩次是歧義錯誤；shutdown 時關閉連線；不做 `forFeature` |
+| `hornero-sea-orm` | `SeaOrmModule::for_root(opts)` / `for_root_with(factory)` / `.tag::<Replica>()`，提供 `Arc<Db<Tag>>` | 預設 global；模組的 identity 是 `Identity::Instance`，每次 `for_root` 都是獨立的實例，同一個 tag 註冊兩次是歧義錯誤；shutdown 時關閉連線；不做 `forFeature` |
 | `hornero-testing` | `TestApp`、`TestClient`、`TestResponse` | 走完整 pipeline，不 bind port |
-| `hornero-openapi` | `OpenApiModule::for_root(OpenApiConfig::new(..))`、`document(&routes, &config)`、`ApiSecurity` | 從 `Routes` 與 `#[routes]` 推導的 `RouteDoc` metadata 產生文件；型別能力以 autoref specialization 判斷，缺少 `ToSchema` 是 warning 而非編譯錯誤；見 [ADR-0006](adr/0006-openapi-inference.md) |
+| `hornero-openapi` | `OpenApiModule::for_root(OpenApiConfig::new(..))`、`document(&routes, &config)`、`ApiSecurity`、`ApiErrors` | 從 `Routes` 與 `#[routes]` 推導的 `RouteDoc` metadata 產生文件，security 來自 guard 的 `ApiSecurity`、錯誤回應來自 filter 的 `ApiErrors`；型別能力以 autoref specialization 判斷，缺少 `ToSchema` 是 warning 而非編譯錯誤；見 [ADR-0006](adr/0006-openapi-inference.md) |
 
 ## 11. Nest 習慣 → Rust 替代方案
 
@@ -236,7 +241,7 @@ let todo: Todo = app.client().with_bearer("t").post("/todos").json(&body).await
 | `throw HttpException` | 沒有例外 | `Result` + `?` + `HttpError` + filter |
 | Pipes | — | extractor / newtype：parse, don't validate |
 | Guard 回 bool + 字串 metadata | 無型別 | `Result<(), HttpError>` + 型別化 metadata + 證明型 extractor |
-| `ModuleRef` / service locator | 依賴隱藏 | 依賴寫在建構子與 handler 簽名；locator 只在測試 |
+| `ModuleRef` / service locator | 依賴隱藏 | 依賴寫在建構子與 handler 簽名；locator（`App::get`）只用於測試與啟動程式碼 |
 | service 上的可變欄位 | 跨 task 共享 | 方法只吃 `&self`；狀態用 `Mutex` / atomic 明示 |
 | 注入 Logger | — | `tracing` |
 | `configService.get('KEY')` | 無型別 | serde typed config 注入 |
