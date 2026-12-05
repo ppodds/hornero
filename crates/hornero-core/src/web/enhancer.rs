@@ -14,6 +14,7 @@ use super::filter::{ErasedFilter, ExceptionFilter};
 use super::guard::{ErasedGuard, Guard};
 use super::interceptor::{ErasedInterceptor, Interceptor};
 use super::middleware::{ErasedMiddleware, Middleware};
+use super::renderer::ErrorRenderer;
 use super::route::Metadata;
 use super::routes::EnhancerInfo;
 use crate::di::injectable::Injectable;
@@ -28,6 +29,7 @@ pub(crate) enum EnhancerKind {
     Filter,
     Middleware,
     Extractor,
+    Renderer,
 }
 
 impl EnhancerKind {
@@ -38,6 +40,7 @@ impl EnhancerKind {
             EnhancerKind::Filter => "filter",
             EnhancerKind::Middleware => "middleware",
             EnhancerKind::Extractor => "extractor",
+            EnhancerKind::Renderer => "error renderer",
         }
     }
 }
@@ -64,11 +67,23 @@ pub struct AppInterceptor<I>(PhantomData<fn() -> I>);
 /// [`Hornero::filter`](crate::Hornero::filter) filters. See [`AppGuard`] for resolution and order.
 pub struct AppFilter<F>(PhantomData<fn() -> F>);
 
+/// Registers the middleware `M` around the whole application, from inside a module, as
+/// [`Hornero::middleware`](crate::Hornero::middleware) does from the builder: Nest's
+/// `consumer.apply(M).forRoutes('*')` in a module's `configure`. It wraps every route and the 404
+/// fallback, unlike [`ModuleDef::middleware`](crate::ModuleDef::middleware), which wraps the
+/// declaring module's routes only.
+///
+/// `M` is resolved in the declaring module, so it may depend on that module's private providers.
+/// Middleware registered on `Hornero` is outermost; module-declared middleware follows, imported
+/// modules outside the modules importing them.
+pub struct AppMiddleware<M>(PhantomData<fn() -> M>);
+
 pub(crate) struct GuardSlot<G>(PhantomData<fn() -> G>);
 pub(crate) struct InterceptorSlot<I>(PhantomData<fn() -> I>);
 pub(crate) struct FilterSlot<F>(PhantomData<fn() -> F>);
 pub(crate) struct MiddlewareSlot<M>(PhantomData<fn() -> M>);
 pub(crate) struct ExtractorSlot<E>(PhantomData<fn() -> E>);
+pub(crate) struct RendererSlot<R>(PhantomData<fn() -> R>);
 
 /// The key of the slot `S` for the enhancer `E`, named after `E` in diagnostics (an unused
 /// `override_guard::<E>()` reports `E`, not the slot type).
@@ -173,7 +188,7 @@ impl EnhancerRef {
         Self {
             kind: EnhancerKind::Middleware,
             name: short_type_name(type_name::<M>()),
-            token: "Middleware",
+            token: "AppMiddleware",
             slot_key: slot_key::<MiddlewareSlot<M>, M>(),
             target_key: Key::of::<M>(),
             make_slot: || {
@@ -209,6 +224,25 @@ impl EnhancerRef {
             describe: <E as Injectable>::describe,
         }
     }
+
+    pub(crate) fn renderer<R: ErrorRenderer + Injectable>() -> Self {
+        Self {
+            kind: EnhancerKind::Renderer,
+            name: short_type_name(type_name::<R>()),
+            token: "ErrorRenderer",
+            slot_key: slot_key::<RendererSlot<R>, R>(),
+            target_key: Key::of::<R>(),
+            make_slot: || {
+                ProviderDef::from_fn::<dyn ErrorRenderer, _, _>(vec![Key::of::<R>()], |r| {
+                    let renderer = r.get::<R>();
+                    async move { Ok(renderer? as Arc<dyn ErrorRenderer>) }
+                })
+                .with_key(slot_key::<RendererSlot<R>, R>())
+            },
+            make_target: ProviderDef::injectable::<R>,
+            describe: <R as Injectable>::describe,
+        }
+    }
 }
 
 /// A replacement for an enhancer slot, registered through `Hornero::override_guard` and friends.
@@ -229,6 +263,18 @@ pub(crate) fn interceptor_override<I: 'static>(
 pub(crate) fn filter_override<F: 'static>(filter: impl ExceptionFilter) -> (Key, ProviderDef) {
     let key = slot_key::<FilterSlot<F>, F>();
     let erased: Arc<dyn ErasedFilter> = Arc::new(filter);
+    (key, ProviderDef::from_arc(erased).with_key(key))
+}
+
+pub(crate) fn middleware_override<M: 'static>(middleware: impl Middleware) -> (Key, ProviderDef) {
+    let key = slot_key::<MiddlewareSlot<M>, M>();
+    let erased: Arc<dyn ErasedMiddleware> = Arc::new(middleware);
+    (key, ProviderDef::from_arc(erased).with_key(key))
+}
+
+pub(crate) fn renderer_override<R: 'static>(renderer: impl ErrorRenderer) -> (Key, ProviderDef) {
+    let key = slot_key::<RendererSlot<R>, R>();
+    let erased: Arc<dyn ErrorRenderer> = Arc::new(renderer);
     (key, ProviderDef::from_arc(erased).with_key(key))
 }
 

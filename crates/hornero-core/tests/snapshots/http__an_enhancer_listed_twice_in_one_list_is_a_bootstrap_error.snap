@@ -1,0 +1,25 @@
+---
+source: crates/hornero-core/tests/http.rs
+expression: err.to_string()
+---
+failed to bootstrap application: 5 problems
+
+[1] duplicate enhancer
+    `AppInterceptor<AppHeader>` is listed more than once in the providers of App.
+    hint: list it once; a repeated guard, interceptor or middleware would run twice for each request, and a repeated filter would never be reached. Lists at different levels, such as a controller's guards and a handler's, may name the same enhancer.
+
+[2] duplicate enhancer
+    `BuilderGuard` is listed more than once in the guards registered on Hornero.
+    hint: list it once; a repeated guard, interceptor or middleware would run twice for each request, and a repeated filter would never be reached. Lists at different levels, such as a controller's guards and a handler's, may name the same enhancer.
+
+[3] duplicate enhancer
+    `ErrorStatus` is listed more than once in the middlewares of App.
+    hint: list it once; a repeated guard, interceptor or middleware would run twice for each request, and a repeated filter would never be reached. Lists at different levels, such as a controller's guards and a handler's, may name the same enhancer.
+
+[4] duplicate enhancer
+    `RootGuard` is listed more than once in the guards of TwiceGuardedController.
+    hint: list it once; a repeated guard, interceptor or middleware would run twice for each request, and a repeated filter would never be reached. Lists at different levels, such as a controller's guards and a handler's, may name the same enhancer.
+
+[5] duplicate enhancer
+    `ModuleFilter` is listed more than once in the filters of TwiceGuardedRoute::find.
+    hint: list it once; a repeated guard, interceptor or middleware would run twice for each request, and a repeated filter would never be reached. Lists at different levels, such as a controller's guards and a handler's, may name the same enhancer.

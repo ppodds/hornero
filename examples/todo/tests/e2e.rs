@@ -249,6 +249,12 @@ async fn the_api_documents_itself() {
 
     let remove = &doc["paths"]["/todos/{id}"]["delete"];
     assert_eq!(remove["parameters"][0]["name"], "id");
+    // From `TodoErrorFilter`'s `ApiErrors`, on the routes that take an id only.
+    assert_eq!(
+        remove["responses"]["404"]["description"],
+        "No todo has this id"
+    );
+    assert!(create["responses"]["404"].is_null());
     assert_eq!(
         remove["responses"]["204"],
         json!({ "description": "No Content" })

@@ -106,6 +106,14 @@ assert_ne!(orders.trace.0, billing.trace.0);
 
 guard、interceptor、filter 與 middleware 可以是 transient：每個用到它的模組各有一個實例，同樣在啟動時建構。
 
+**固定的值不能是 transient**：`ProviderDef::value(v)`、`ProviderDef::from_arc(arc)`（以及 `#[module(providers = [value(..)])]`、`m.provide_value(..)`）只有那一個實例，宣告成 transient 會讓每個使用者共用它，和「每個使用者一個」的承諾相反，所以是啟動錯誤。需要每個使用者一個新實例時，改用 factory：
+
+```text
+[1] invalid provider
+    Clock (in App) is registered incorrectly: a fixed value (`ProviderDef::value` or `from_arc`) cannot be transient; every consumer would share its one instance.
+    hint: drop `.scope(Scope::Transient)`, or register a factory (`ProviderDef::factory`), which builds a fresh instance for each consumer.
+```
+
 ## Request 資料
 
 request 的資料放在 request 自己身上：guard、interceptor 與 middleware 把資料寫進 extensions，handler 用 extractor 讀取。

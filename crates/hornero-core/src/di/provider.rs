@@ -29,8 +29,17 @@ pub struct ProviderDef {
     pub(crate) scope: Scope,
     pub(crate) has_hooks: bool,
     pub(crate) factory: Factory,
+    /// Built from one instance (`value`, `from_arc`): every call of the factory returns it.
+    fixed: bool,
     /// A builder misuse recorded for the graph to report (builders cannot return errors).
-    pub(crate) invalid: Option<String>,
+    invalid: Option<Misuse>,
+}
+
+/// A provider registration the graph reports as [`Problem::InvalidProvider`](crate::Problem).
+#[derive(Clone)]
+pub(crate) struct Misuse {
+    pub(crate) reason: String,
+    pub(crate) hint: String,
 }
 
 impl ProviderDef {
@@ -51,6 +60,7 @@ impl ProviderDef {
                     })
                 })
             }),
+            fixed: false,
             invalid: None,
         }
     }
@@ -79,16 +89,19 @@ impl ProviderDef {
                     })
                 })
             }),
+            fixed: false,
             invalid: None,
         }
     }
 
-    /// Nest's `useValue`.
+    /// Nest's `useValue`. The value is the single instance: it cannot be
+    /// [`Scope::Transient`], which is a bootstrap error.
     pub fn value<T: Send + Sync + 'static>(value: T) -> Self {
         Self::from_arc(Arc::new(value))
     }
 
-    /// Like [`value`](ProviderDef::value), for unsized types such as `Arc<dyn Trait>`.
+    /// Like [`value`](ProviderDef::value), for unsized types such as `Arc<dyn Trait>`. Like a
+    /// value, it cannot be [`Scope::Transient`].
     pub fn from_arc<T: ?Sized + Send + Sync + 'static>(value: Arc<T>) -> Self {
         let instance = Instance::new(value);
         Self {
@@ -105,6 +118,7 @@ impl ProviderDef {
                     })
                 })
             }),
+            fixed: true,
             invalid: None,
         }
     }
@@ -146,11 +160,13 @@ impl ProviderDef {
                     })
                 })
             }),
+            fixed: false,
             invalid: None,
         }
     }
 
-    /// Sets the scope.
+    /// Sets the scope. A transient [`value`](Self::value) or [`from_arc`](Self::from_arc)
+    /// provider is a bootstrap error: its one instance would be shared by every consumer.
     pub fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self
@@ -173,11 +189,14 @@ impl ProviderDef {
     pub fn with_hooks<T: Lifecycle>(mut self) -> Self {
         // Compare types, not keys: a qualified provider of `T` takes hooks of `T` too.
         if self.key.type_id() != TypeId::of::<T>() {
-            self.invalid = Some(format!(
-                "`with_hooks::<{}>()` was called on a provider of `{}`",
-                Key::of::<T>(),
-                self.key
-            ));
+            self.invalid = Some(Misuse {
+                reason: format!(
+                    "`with_hooks::<{}>()` was called on a provider of `{}`",
+                    Key::of::<T>(),
+                    self.key
+                ),
+                hint: "`with_hooks::<T>()` takes the type the provider produces; check the type parameter.".into(),
+            });
             return self;
         }
         let inner = self.factory;
@@ -193,6 +212,21 @@ impl ProviderDef {
         });
         self.has_hooks = true;
         self
+    }
+
+    /// What is wrong with this registration, if anything. Checked when the graph is built, so the
+    /// order of the builder calls does not matter.
+    pub(crate) fn misuse(&self) -> Option<Misuse> {
+        if let Some(misuse) = &self.invalid {
+            return Some(misuse.clone());
+        }
+        if self.fixed && self.scope == Scope::Transient {
+            return Some(Misuse {
+                reason: "a fixed value (`ProviderDef::value` or `from_arc`) cannot be transient; every consumer would share its one instance".into(),
+                hint: "drop `.scope(Scope::Transient)`, or register a factory (`ProviderDef::factory`), which builds a fresh instance for each consumer.".into(),
+            });
+        }
+        None
     }
 
     /// Replaces the key while keeping the instance type. Used for enhancer slots.

@@ -143,6 +143,8 @@ impl<T: Validate> Validated for MyExtractor<T> {
 
 要分辨「格式錯誤」與「規則不通過」，看回應裡有沒有 `errors` 欄位即可。
 
+內層 extractor 的 rejection 和 handler 參數的 rejection 走同一段邏輯（`HttpError::from_rejection`）：rejection 的 header 保留；自訂 extractor 以 `HttpError` 拒絕時，回應就是那個 `HttpError`，不會被當成文字包進 `detail`。
+
 不用 `Valid` 的 axum extractor（例如單純的 `Json<T>`）被拒絕時，hornero 保留 axum 的狀態碼與訊息，同樣交給 renderer，所以格式一致。`Valid` 多做的是檢查規則，並把欄位錯誤放在 `errors`。
 
 ## 常用的 garde 規則

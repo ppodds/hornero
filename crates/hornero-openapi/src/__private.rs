@@ -1,11 +1,11 @@
 //! Support for the code `#[routes]`, `#[controller]` and `#[derive(Injectable)]` generate with
 //! hornero's `openapi` feature. Not public API: it changes without notice.
 //!
-//! The macros only see syntax, so whether a type implements `ToSchema`, `IntoParams` or
-//! `ApiSecurity` is decided by autoref specialization on [`Probe`]: the generated code calls a
-//! method on `&&Probe<T>` (or `&&&Probe<T>`), and method resolution picks the most specific
-//! trait whose bounds `T` meets, falling back to one that only records a warning. A missing impl
-//! never fails the build.
+//! The macros only see syntax, so whether a type implements `ToSchema`, `IntoParams`,
+//! `ApiSecurity` or `ApiErrors` is decided by autoref specialization on [`Probe`]: the generated
+//! code calls a method on `&&Probe<T>` (or `&&&Probe<T>`), and method resolution picks the most
+//! specific trait whose bounds `T` meets, falling back to one that only records a warning (or does
+//! nothing). A missing impl never fails the build.
 
 use std::any::type_name;
 use std::marker::PhantomData;
@@ -20,6 +20,7 @@ use utoipa::openapi::{Ref, RefOr, Required};
 pub use utoipa::openapi::path::ParameterIn;
 pub use utoipa::{IntoParams, PartialSchema, ToSchema};
 
+use crate::errors::{ApiErrors, describe_errors};
 use crate::security::{ApiSecurity, describe_security};
 
 /// Named schemas, as `ToSchema::schemas` collects them.
@@ -298,11 +299,11 @@ impl<T: ?Sized> NoParamsProbe for Probe<T> {
 /// Picked for `(&&Probe::<T>::new())` when `T: ApiSecurity`.
 pub trait SecurityProbe {
     /// Stores `T`'s security scheme in `meta`.
-    fn describe_into(&self, meta: &mut Metadata);
+    fn describe_security_into(&self, meta: &mut Metadata);
 }
 
 impl<T: ApiSecurity> SecurityProbe for &Probe<T> {
-    fn describe_into(&self, meta: &mut Metadata) {
+    fn describe_security_into(&self, meta: &mut Metadata) {
         describe_security::<T>(meta);
     }
 }
@@ -310,11 +311,33 @@ impl<T: ApiSecurity> SecurityProbe for &Probe<T> {
 /// The fallback of [`SecurityProbe`].
 pub trait NoSecurityProbe {
     /// Does nothing.
-    fn describe_into(&self, meta: &mut Metadata);
+    fn describe_security_into(&self, meta: &mut Metadata);
 }
 
 impl<T: ?Sized> NoSecurityProbe for Probe<T> {
-    fn describe_into(&self, _meta: &mut Metadata) {}
+    fn describe_security_into(&self, _meta: &mut Metadata) {}
+}
+
+/// Picked for `(&&Probe::<T>::new())` when `T: ApiErrors`.
+pub trait ErrorsProbe {
+    /// Stores `T`'s error responses in `meta`.
+    fn describe_errors_into(&self, meta: &mut Metadata);
+}
+
+impl<T: ApiErrors> ErrorsProbe for &Probe<T> {
+    fn describe_errors_into(&self, meta: &mut Metadata) {
+        describe_errors::<T>(meta);
+    }
+}
+
+/// The fallback of [`ErrorsProbe`].
+pub trait NoErrorsProbe {
+    /// Does nothing.
+    fn describe_errors_into(&self, meta: &mut Metadata);
+}
+
+impl<T: ?Sized> NoErrorsProbe for Probe<T> {
+    fn describe_errors_into(&self, _meta: &mut Metadata) {}
 }
 
 /// A request or response body.

@@ -41,7 +41,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 | Feature | 內容 |
 |---|---|
-| `openapi` | `hornero::openapi`（[`hornero-openapi`](hornero-openapi.md)）。`#[routes]` 從每個 handler 的簽名與 doc comment 推導 OpenAPI 文件，`#[derive(Injectable)]` 與 `#[injectable]` 記錄實作 `ApiSecurity` 的 guard 的 security scheme |
+| `openapi` | `hornero::openapi`（[`hornero-openapi`](hornero-openapi.md)）。`#[routes]` 從每個 handler 的簽名與 doc comment 推導 OpenAPI 文件，`#[derive(Injectable)]` 與 `#[injectable]` 記錄實作 `ApiSecurity` 的 guard 的 security scheme，以及實作 `ApiErrors` 的 filter 的錯誤回應。這些推導只有 macro 提供，手寫的路由見 [不用 macro](../guide/13-without-macros.md#openapi-推導只有-macro-提供) |
 | `swagger-ui` | `openapi`，加上 Swagger UI |
 | `multipart` | 檔案上傳：開啟 axum 的 `Multipart` extractor（`hornero::axum::extract::Multipart`），它的錯誤經 `?` 轉換時保留 axum 的狀態碼（400、413），見 [檔案上傳](../guide/14-recipes.md#檔案上傳) |
 
@@ -59,8 +59,8 @@ use hornero::prelude::*;
 |---|---|
 | `std` | `Arc` |
 | `axum` | `Json`、`Extension`、`Path`、`Query`、`StatusCode`、`IntoResponse`、`Response` |
-| hornero 型別 | `App`、`Hornero`、`Module`、`ModuleDef`、`Scope`、`Qualified`、`RouteContext`、`GuardContext`、`HttpError`、`BoxError`、`Shutdown`、`AppGuard`、`AppInterceptor`、`AppFilter`、`Extracted` |
-| hornero trait | `Injectable`、`Controller`、`Extractor`、`Guard`、`Interceptor`、`ExceptionFilter`、`Middleware`、`Lifecycle` |
+| hornero 型別 | `App`、`Hornero`、`Module`、`ModuleDef`、`Scope`、`Qualified`、`RouteContext`、`GuardContext`、`HttpError`、`BoxError`、`Shutdown`、`AppGuard`、`AppInterceptor`、`AppFilter`、`AppMiddleware`、`Extracted` |
+| hornero trait | `Injectable`、`Controller`、`Extractor`、`Guard`、`Interceptor`、`ExceptionFilter`、`ErrorRenderer`、`Middleware`、`Lifecycle` |
 | macro | `Injectable`（derive）、`injectable`、`module`、`controller`、`routes`、`guards`、`interceptors`、`filters`、`meta`、`api_response`、`api_body`、`api_tags`、`api_exclude`、`bind` |
 
 `prelude` 刻意不包含較少用到的項目，例如 `ProviderDef`、`Key`、`Dependency`、`Resolver`、`Metadata`、`BootError`、`Problem`；需要時以 `hornero::ProviderDef` 等路徑使用。
@@ -219,9 +219,15 @@ assert_eq!(app.get::<Mailer>().unwrap().from(), "noreply@example.com");
     controllers = [TodoController],
     exports = [TodoService, dyn TodoRepo, Qualified<Pool, Primary>, module(AuthModule)],
     middlewares = [RequestIdMiddleware],
+    layers = [TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(5))], // 任何 tower layer
+    extend = mounts,                                      // fn(&mut ModuleDef)，最後呼叫
     global,
 )]
 pub struct TodoModule;
+
+fn mounts(m: &mut ModuleDef) {
+    m.mount_router("/legacy", legacy::router());
+}
 ```
 
 所有選項都可省略，順序不限；沒有任何選項時寫 `#[module]`。
@@ -233,6 +239,8 @@ pub struct TodoModule;
 | `controllers = [..]` | controller 型別 | `m.controller::<T>()` |
 | `exports = [..]` | provider 型別、`Qualified<T, Q>`（帶 qualifier 的 provider），或 `module(Type)` 轉出 import 的模組 | `m.export::<T>()` / `m.export_qualified::<T, Q>()` / `m.export_module::<T>()` |
 | `middlewares = [..]` | DI middleware 型別，先列的在外層 | `m.middleware::<T>()` |
+| `layers = [..]` | tower layer（運算式），只包住本模組的路由與 mount；先列的在外層 | `m.layer(expr)` |
+| `extend = path` | 一個 `fn(&mut ModuleDef)`，在其他選項之後呼叫，給選項沒有涵蓋的 builder 呼叫用（`mount`、`mount_router`、`provide_arc`、條件式註冊…）；簽名不符時編譯錯誤指向這個選項 | `path(m)` |
 | `global` | 讓 exports 對所有模組可見 | `m.global()` |
 
 `providers` 的元素：
@@ -241,7 +249,7 @@ pub struct TodoModule;
 |---|---|---|
 | `Type` | class provider，`Type: Injectable` | `m.provide::<Type>()` |
 | `Qualified<T, Q>` | 以 qualifier `Q` 註冊的 class provider，`T: Injectable` | `m.provide::<Qualified<T, Q>>()` |
-| `AppGuard<G>`、`AppInterceptor<I>`、`AppFilter<F>` | 套用到整個應用所有路由的 enhancer，在本模組解析（Nest 的 `APP_GUARD`、`APP_INTERCEPTOR`、`APP_FILTER`）；見 [`AppGuard`](hornero-core.md#appguardappinterceptorappfilter) | `m.provide::<AppGuard<G>>()` |
+| `AppGuard<G>`、`AppInterceptor<I>`、`AppFilter<F>`、`AppMiddleware<M>` | 套用到整個應用的 enhancer，在本模組解析（Nest 的 `APP_GUARD`、`APP_INTERCEPTOR`、`APP_FILTER`，以及 `forRoutes('*')` 的 middleware）；見 [`AppGuard`](hornero-core.md#appguardappinterceptorappfilterappmiddleware) | `m.provide::<AppGuard<G>>()` |
 | `bind!(dyn Trait => Impl)`，或任何 `name!(..)` | 產生 `ProviderDef` 的 macro | `m.provider(name!(..))` |
 | `value(expr)` | 固定值（`useValue`） | `m.provider(ProviderDef::value(expr))` |
 | `factory(closure)` | async factory，參數為注入的 [`Dependency`](hornero-core.md#trait-dependency)（`useFactory`） | `m.provider(ProviderDef::factory(closure))` |
@@ -249,7 +257,7 @@ pub struct TodoModule;
 
 `bind!(..)`、`value(..)`、`factory(..)` 與 `provider(..)` 後面可以接 [`ProviderDef`](hornero-core.md#providerdef) 的 builder 方法，例如 `value(Pool::new(url)).qualified::<Primary>()`、`factory(make_client).scope(Scope::Transient)`。
 
-需要條件式註冊、迴圈或 `layer` 等 macro 沒有提供的功能時，改為手寫 `impl Module`，見 [不用 macro](../guide/13-without-macros.md)。
+需要條件式註冊、迴圈、`mount` 等 macro 沒有選項的功能時，用 `extend = f` 把它們寫在一個 `fn(&mut ModuleDef)` 裡，其他部分照樣用選項；整個模組都需要手寫時，見 [不用 macro](../guide/13-without-macros.md)。
 
 ```rust
 use hornero::ProviderDef;
@@ -546,9 +554,9 @@ macro 只是 [L1 API](../guide/13-without-macros.md) 的簡寫。
 | `#[inject(scope = s)]` | `const SCOPE = Scope::S;` |
 | `#[inject(hooks)]` | `const LIFECYCLE = hornero::hooks::<Self>();` |
 | `#[injectable] impl` | 原本的 `impl`，加上呼叫建構函式的 `impl Injectable` |
-| `#[module(..)]` | `impl Module`：依序呼叫 `global`、`import`、provider 註冊、`controller`、`middleware`、`export` |
+| `#[module(..)]` | `impl Module`：依序呼叫 `global`、`import`、provider 註冊、`controller`、`middleware`、`layer`、`export`，最後呼叫 `extend` 的函式 |
 | `#[controller(..)]` | `#[derive(Injectable)]`，加上設定前綴與 enhancer 的 `impl ControllerAttrs`；下方的 `#[guards(G)]` 等變成 `c.guard::<G>()` 等呼叫 |
 | `#[routes]` | `impl Controller`：先呼叫 `ControllerAttrs::configure`，再為每個方法呼叫 `c.route(method, path, name, closure)` 與 `.guard::<G>()` 等 |
-| `openapi` feature | `#[routes]` 為每條路由多加一個 `.meta(..)`，內容是從簽名、doc comment 與 `#[api_*]` 推導的文件；`#[controller]` 的 `#[api_*]` 變成 `c.meta(..)`；`#[derive(Injectable)]` 多產生 `fn describe`，記錄 `ApiSecurity` scheme |
+| `openapi` feature | `#[routes]` 為每條路由多加一個 `.meta(..)`，內容是從簽名、doc comment 與 `#[api_*]` 推導的文件；`#[controller]` 的 `#[api_*]` 變成 `c.meta(..)`；`#[derive(Injectable)]` 多產生 `fn describe`，記錄 `ApiSecurity` scheme 與 `ApiErrors` 回應 |
 
 產生的程式碼一律使用 `::hornero::` 路徑，所以使用 macro 的 crate 必須依賴 `hornero`（而不是只依賴 `hornero-core`）。

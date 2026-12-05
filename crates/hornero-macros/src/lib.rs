@@ -1,5 +1,8 @@
 //! Procedural macros for hornero. Every macro expands to the public builder API of `hornero-core`,
-//! so anything written with them can also be written by hand.
+//! so anything written with them can also be written by hand, with one exception: the OpenAPI
+//! documentation `#[routes]` and `#[controller]` infer with the `openapi` feature (parameters,
+//! bodies, responses) uses private types of `hornero-openapi`. Hand-written routes are still listed
+//! in the document, and `OpenApiConfig::modify` fills in the rest (ADR-0006).
 
 #![warn(missing_docs)]
 
@@ -59,10 +62,22 @@ pub fn injectable(args: TokenStream, item: TokenStream) -> TokenStream {
 ///     providers = [TodoService, bind!(dyn TodoRepo => SeaOrmTodoRepo), value(Clock::system())],
 ///     exports = [TodoService, module(AuthModule)],
 ///     middlewares = [RequestIdMiddleware],
+///     layers = [CorsLayer::permissive()],
+///     extend = mounts,
 ///     global,
 /// )]
 /// pub struct TodoModule;
+///
+/// /// Everything else `ModuleDef` offers, called after the options above.
+/// fn mounts(m: &mut ModuleDef) {
+///     m.mount_router("/legacy", legacy::router());
+/// }
 /// ```
+///
+/// `layers` passes each expression to `ModuleDef::layer`. `extend` names a
+/// `fn(&mut ModuleDef)` that the generated `define` calls last, for the builder calls no option
+/// covers (`mount`, `mount_router`, `provide_arc`, ...), so a module needs no hand-written
+/// `impl Module` for one of them.
 #[proc_macro_attribute]
 pub fn module(args: TokenStream, item: TokenStream) -> TokenStream {
     module::expand(args.into(), item.into())

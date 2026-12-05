@@ -336,8 +336,47 @@ assert_eq!(app.get::<Tokens>().unwrap().cache.0, 60);
 模組也可以帶上只作用在自己 controller 上的東西：
 
 - `middlewares = [M]` / `m.middleware::<M>()`：需要 DI 的 middleware。
-- `m.layer(layer)`：任何 tower layer，例如只對 admin 模組加上 timeout。
+- `layers = [layer]` / `m.layer(layer)`：任何 tower layer，例如只對 admin 模組加上 timeout。
 - `m.mount_router(path, router)` / `m.mount(path, factory)`：掛進一個現成的 axum `Router`。
+
+`#[module]` 沒有專屬選項的 builder 呼叫（`mount`、`mount_router`，或依條件註冊的 provider）寫在一個 `fn(&mut ModuleDef)` 裡，用 `extend = f` 接上。它在其他選項之後呼叫，所以不必為了一個 mount 把整個模組改成手寫：
+
+```rust
+use hornero::axum::Router;
+use hornero::axum::routing::get;
+use hornero::prelude::*;
+use tower_http::timeout::TimeoutLayer;
+
+#[controller("/admin")]
+struct AdminController;
+
+#[routes]
+impl AdminController {
+    #[get("/")]
+    fn index(&self) -> &'static str {
+        "admin"
+    }
+}
+
+/// macro 沒有選項的部分
+fn legacy(m: &mut ModuleDef) {
+    m.mount_router("/legacy", Router::new().route("/ping", get(|| async { "pong" })));
+}
+
+#[module(
+    controllers = [AdminController],
+    layers = [TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, std::time::Duration::from_secs(5))],
+    extend = legacy,
+)]
+struct AdminModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let app = hornero_testing::TestApp::new(AdminModule).build().await.unwrap();
+assert_eq!(app.client().get("/admin").await.text(), "admin");
+assert_eq!(app.client().get("/legacy/ping").await.text(), "pong");
+# }
+```
 
 順序與差異見 [Request pipeline](05-request-pipeline.md)，掛載 axum router 見 [不用 macro](13-without-macros.md#l0掛進既有的-axum-router)。
 

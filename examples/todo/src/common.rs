@@ -36,15 +36,23 @@ impl Interceptor for LoggingInterceptor {
     }
 }
 
-/// The application's error format: the default problem document plus the route that failed.
-pub fn problem(err: &HttpError, ctx: &RouteContext) -> Response {
-    let mut problem = err.to_problem();
-    problem["instance"] = json!(ctx.path());
-    problem["handler"] = json!(format!("{}::{}", ctx.controller(), ctx.handler()));
-    (
-        err.status(),
-        [(CONTENT_TYPE, "application/problem+json")],
-        problem.to_string(),
-    )
-        .into_response()
+/// The application's error format: the default problem document plus the route that failed, for
+/// the errors a route answers with (a 404 for an unknown path has none).
+#[derive(Injectable)]
+pub struct ProblemWithRoute;
+
+impl ErrorRenderer for ProblemWithRoute {
+    fn render(&self, err: &HttpError, route: Option<&RouteContext>) -> Response {
+        let mut problem = err.to_problem();
+        if let Some(route) = route {
+            problem["instance"] = json!(route.path());
+            problem["handler"] = json!(format!("{}::{}", route.controller(), route.handler()));
+        }
+        (
+            err.status(),
+            [(CONTENT_TYPE, "application/problem+json")],
+            problem.to_string(),
+        )
+            .into_response()
+    }
 }

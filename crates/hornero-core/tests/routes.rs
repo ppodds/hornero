@@ -6,8 +6,9 @@ use axum::Router;
 use axum::routing::get as axum_get;
 use common::get;
 use hornero_core::{
-    AppGuard, BoxError, Controller, ControllerDef, Guard, GuardContext, Hornero, HttpError,
-    Injectable, Key, Metadata, Module, ModuleDef, Resolver, Routes,
+    AppFilter, AppGuard, BoxError, Controller, ControllerDef, ExceptionFilter, Guard, GuardContext,
+    Hornero, HttpError, Injectable, Key, Metadata, Module, ModuleDef, Resolver, RouteContext,
+    Routes,
 };
 
 /// Declares a unit struct with a trivial `Injectable` impl.
@@ -34,6 +35,33 @@ macro_rules! pass_guards {
 }
 
 pass_guards!(GlobalGuard, ModuleGuard, ControllerGuard, HandlerGuard);
+
+/// The error every test filter catches.
+#[derive(Debug)]
+struct Oops;
+
+impl std::fmt::Display for Oops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("oops")
+    }
+}
+
+impl std::error::Error for Oops {}
+
+/// Declares unit exception filters for `Oops`.
+macro_rules! oops_filters {
+    ($($name:ident),+) => {$(
+        unit_injectable!($name);
+        impl ExceptionFilter for $name {
+            type Error = Oops;
+            async fn catch(&self, _: &Oops, _: &RouteContext) -> HttpError {
+                HttpError::conflict(stringify!($name))
+            }
+        }
+    )+};
+}
+
+oops_filters!(GlobalFilter, ModuleFilter, ControllerFilter, HandlerFilter);
 
 struct Roles(&'static [&'static str]);
 struct Public;
@@ -63,10 +91,14 @@ impl Injectable for ItemController {
 
 impl Controller for ItemController {
     fn routes(c: &mut ControllerDef<Self>) {
-        c.prefix("/items").guard::<ControllerGuard>().meta(Public);
+        c.prefix("/items")
+            .guard::<ControllerGuard>()
+            .filter::<ControllerFilter>()
+            .meta(Public);
         c.get("/", "list", |_: Arc<Self>| async { "[]" });
         c.delete("/{id}", "remove", |_: Arc<Self>| async { "" })
             .guard::<HandlerGuard>()
+            .filter::<HandlerFilter>()
             .meta(Roles(&["admin"]));
     }
 }
@@ -77,6 +109,7 @@ impl Module for ItemModule {
     fn define(&self, m: &mut ModuleDef) {
         m.provide::<Unbuildable>()
             .provide::<AppGuard<ModuleGuard>>()
+            .provide::<AppFilter<ModuleFilter>>()
             .controller::<ItemController>();
     }
 }
@@ -164,6 +197,36 @@ fn the_route_table_lists_guards_in_the_order_they_run() {
     let handler_guard = routes.iter().nth(1).unwrap().guards().last().unwrap();
     assert!(handler_guard.is::<HandlerGuard>());
     assert!(!handler_guard.is::<ControllerGuard>());
+}
+
+#[test]
+fn the_route_table_lists_filters_in_the_order_they_are_tried() {
+    let routes = Hornero::new(ItemModule)
+        .filter::<GlobalFilter>()
+        .routes()
+        .unwrap();
+    let names = |index: usize| -> Vec<String> {
+        let route = routes.iter().nth(index).unwrap();
+        route
+            .filters()
+            .iter()
+            .map(|filter| filter.name().to_owned())
+            .collect()
+    };
+    // Most specific first: the first filter for the error's type maps it.
+    assert_eq!(
+        names(0),
+        ["ControllerFilter", "GlobalFilter", "ModuleFilter"]
+    );
+    assert_eq!(
+        names(1),
+        [
+            "HandlerFilter",
+            "ControllerFilter",
+            "GlobalFilter",
+            "ModuleFilter"
+        ]
+    );
 }
 
 #[test]

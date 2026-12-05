@@ -17,6 +17,8 @@ utoipa = "6"                                                 # derive macro 產�
 | [`ApiSecurity`](#trait-apisecurity) | 讓 guard 或 `Extractor` 在文件中宣告 security scheme |
 | [`SecurityScheme`](#securityscheme) | security scheme 與常見 scheme 的捷徑 |
 | [`describe_security`](#describe_security) | 手寫 `Injectable` 的 guard 用來記錄 scheme |
+| [`ApiErrors`](#trait-apierrors) | 讓 exception filter 在文件中宣告它產生的錯誤回應 |
+| [`describe_errors`](#describe_errors) | 手寫 `Injectable` 的 filter 用來記錄錯誤回應 |
 | `ToSchema`、`IntoParams` | re-export 的 utoipa derive 與 trait，給 DTO 與 query 型別使用 |
 | `OpenApi` | re-export 的 `utoipa::openapi::OpenApi`，也就是產生的文件 |
 | `utoipa` | re-export 的 utoipa crate |
@@ -138,7 +140,7 @@ pub fn warnings(routes: &Routes, config: &OpenApiConfig) -> Vec<String>;
 
 - `openapi` 是 `3.1.0`；路徑依路由表的順序排列，axum 的 `{*rest}` 寫成 `{rest}`。
 - `operationId` 是 `{controller}_{handler}`；預設的 tag 是 controller 名稱去掉 `Controller`。
-- 錯誤回應的 body 是 `components.schemas.ProblemDetails`，對應 `HttpError` 的 problem+json 格式，content type 是 `application/problem+json`。
+- 錯誤回應的 body 是 `components.schemas.ProblemDetails`，對應 `HttpError` 的 problem+json 格式，content type 是 `application/problem+json`。應用以 `Hornero::error_renderer::<R>()` 換掉格式時，文件不會跟著改，請用 `OpenApiConfig::modify` 改寫。
 
 ---
 
@@ -253,3 +255,39 @@ let doc = serde_json::to_value(&doc).unwrap();
 assert_eq!(doc["paths"]["/reports"]["get"]["security"], serde_json::json!([{ "api_key": [] }]));
 assert_eq!(doc["components"]["securitySchemes"]["api_key"]["in"], "header");
 ```
+
+---
+
+## `trait ApiErrors`
+
+```rust,ignore
+pub trait ApiErrors {
+    fn responses() -> Vec<(u16, &'static str)>;
+    fn applies(_route: &RouteInfo) -> bool { true }
+}
+```
+
+讓 exception filter 在文件中宣告它產生的錯誤回應：domain error 變成的狀態碼只寫在 filter 上，不必在每個 handler 重複 `#[api_response]`。filter 會被試到的每一條路由（[`RouteInfo::filters`](hornero-core.md#routesrouteinfo-與-enhancerinfo)：handler、controller、`Hornero::filter`、`AppFilter`）都會列出這些回應，body 是 `ProblemDetails`。
+
+| 方法 | 說明 |
+|---|---|
+| `responses()` | 狀態碼與說明 |
+| `applies(route)` | 這條路由是否列出這些回應，預設都列出。hornero 不知道哪條路由會拋出 filter 的錯誤型別，全域 filter 尤其需要它縮小範圍 |
+
+| 規則 | 說明 |
+|---|---|
+| 與 `#[api_response]` | 路由自己的 `#[api_response]`（handler 或 controller 上的）同一個狀態碼時，以它為準 |
+| 多個 filter | 同一個狀態碼以先被試到的 filter 為準 |
+| 記錄 | 開啟 `openapi` feature 時，`#[derive(Injectable)]` 與 `#[injectable]` 會記錄實作了 `ApiErrors` 的型別的回應；手寫的 `Injectable` 用 [`describe_errors`](#describe_errors) |
+
+範例見 [OpenAPI](../guide/16-openapi.md#錯誤回應從-exception-filter-推導)。
+
+---
+
+## `describe_errors`
+
+```rust,ignore
+pub fn describe_errors<F: ApiErrors>(meta: &mut Metadata);
+```
+
+在 [`Injectable::describe`](hornero-core.md#trait-injectable) 中記錄 `F` 的錯誤回應，給手寫 `Injectable` 的 filter 使用，用法和 [`describe_security`](#describe_security) 相同。用 derive 的 filter 不需要它。

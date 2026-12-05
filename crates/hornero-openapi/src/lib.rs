@@ -15,6 +15,8 @@
 //! * **Summary and description** come from the handler's doc comment, `deprecated` from
 //!   `#[deprecated]`, and the tag from the controller's name.
 //! * **Security** comes from guards implementing [`ApiSecurity`].
+//! * **Error responses** come from the exception filters of each route implementing
+//!   [`ApiErrors`].
 //!
 //! `#[api_response(...)]`, `#[api_body(...)]`, `#[api_tags(...)]` and `#[api_exclude]` fill in
 //! the rest, and [`OpenApiConfig::modify`] edits the finished document.
@@ -45,6 +47,7 @@
 
 mod config;
 mod document;
+mod errors;
 mod module;
 mod security;
 #[cfg(feature = "swagger-ui")]
@@ -55,6 +58,7 @@ pub mod __private;
 
 pub use config::OpenApiConfig;
 pub use document::{document, warnings};
+pub use errors::{ApiErrors, describe_errors};
 pub use module::OpenApiModule;
 pub use security::{ApiSecurity, SecurityScheme, describe_security};
 

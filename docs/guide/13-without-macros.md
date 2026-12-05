@@ -1,6 +1,6 @@
 # 13. 不用 macro：漸進式採用與自製整合 crate
 
-hornero 的每個 macro 都只是展開成公開的 builder API。所以你可以：
+hornero 的每個 macro 都只是展開成公開的 builder API（唯一的例外是 OpenAPI 推導，見 [下方](#openapi-推導只有-macro-提供)）。所以你可以：
 
 | 層級 | 做法 | 適合 |
 |---|---|---|
@@ -282,11 +282,15 @@ impl Module for UsersModule {
 |---|---|
 | `#[derive(Injectable)]` | `impl Injectable`：每個 `Arc<T>` 欄位對應一個 `Key::of::<T>()` 與一次 `resolver.get::<T>()`；`#[inject(qualifier = Q)]` 與 `Option<Arc<T>>` 欄位對應 `Key::of::<T>().qualified::<Q>()`、`.optional()` 與 `resolver.resolve::<..>()` |
 | `#[injectable] impl` | `impl Injectable`：建構函式的每個參數對應一個依賴，最後呼叫建構函式 |
-| `#[module(...)]` | `impl Module`：每個選項對應一次 `m.global()`、`m.import(..)`、`m.provide::<T>()`、`m.provider(..)`、`m.controller::<C>()`、`m.middleware::<M>()`、`m.export::<T>()`、`m.export_qualified::<T, Q>()`、`m.export_module::<M>()`；`value(..)` 與 `factory(..)` 變成 `m.provider(ProviderDef::value(..))` 與 `m.provider(ProviderDef::factory(..))` |
+| `#[module(...)]` | `impl Module`：每個選項對應一次 `m.global()`、`m.import(..)`、`m.provide::<T>()`、`m.provider(..)`、`m.controller::<C>()`、`m.middleware::<M>()`、`m.layer(..)`、`m.export::<T>()`、`m.export_qualified::<T, Q>()`、`m.export_module::<M>()`；`value(..)` 與 `factory(..)` 變成 `m.provider(ProviderDef::value(..))` 與 `m.provider(ProviderDef::factory(..))`；`extend = f` 最後呼叫 `f(m)` |
 | `#[controller(...)]` | `#[derive(Injectable)]` 加上 `impl ControllerAttrs`，在其中設定前綴、enhancer 與 metadata |
 | `#[routes]` | `impl Controller`：先呼叫 `ControllerAttrs::configure`，再為每個方法呼叫一次 `c.route(..)` |
 
 想看展開結果，可以用 `cargo expand`。
+
+### OpenAPI 推導只有 macro 提供
+
+開啟 `openapi` feature 時，`#[routes]` 與 `#[controller]` 從 handler 簽名、doc comment 與 `#[api_*]` 推導的文件放在 `hornero::openapi::__private` 的型別裡，不是公開 API。手寫 `impl Controller` 的路由仍然出現在文件裡（路徑、method、tag、guard 推導的 security、filter 推導的錯誤回應都來自路由表），但沒有參數、body 與回應的 schema；需要時用 `OpenApiConfig::modify` 補上，見 [OpenAPI](16-openapi.md)。`ApiSecurity`、`ApiErrors` 這類從 enhancer 推導的部分不受影響：手寫的 `Injectable` 呼叫 `describe_security` / `describe_errors` 即可。理由見 [ADR-0006](../adr/0006-openapi-inference.md)。
 
 ## `ProviderDef`
 

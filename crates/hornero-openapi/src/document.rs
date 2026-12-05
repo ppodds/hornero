@@ -14,6 +14,7 @@ use utoipa::openapi::{
 
 use crate::__private::{BodyDoc, ControllerDoc, OperationDoc, RouteDoc, SchemaDoc};
 use crate::config::OpenApiConfig;
+use crate::errors::ErrorsDoc;
 use crate::security::{SecurityDoc, SecurityScheme};
 
 /// The component name of hornero's error body.
@@ -176,6 +177,15 @@ impl Builder {
                 .responses
                 .responses
                 .insert(status.to_string(), response(&description, content));
+        }
+        // The route's exception filters: what its domain errors turn into. The route's own
+        // `#[api_response]` was inserted first, so it wins for the same status.
+        for (status, description) in filter_responses(route) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                operation.responses.responses.entry(status.to_string())
+            {
+                entry.insert(response(description, Some(self.problem())));
+            }
         }
         if validated && !operation.responses.responses.contains_key("422") {
             let content = Some(self.problem());
@@ -552,6 +562,29 @@ fn problem_schema() -> RefOr<Schema> {
         .required("status")
         .required("detail")
         .into()
+}
+
+/// The responses the exception filters of `route` document with `ApiErrors`, in the order the
+/// filters are tried: for a status several filters document, the one tried first.
+fn filter_responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+    let mut responses: Vec<(u16, &'static str)> = Vec::new();
+    for filter in route.filters() {
+        let Some(errors) = filter.meta::<ErrorsDoc>() else {
+            continue;
+        };
+        if !(errors.applies)(route) {
+            continue;
+        }
+        for (status, description) in (errors.responses)() {
+            if !responses
+                .iter()
+                .any(|(documented, _)| *documented == status)
+            {
+                responses.push((status, description));
+            }
+        }
+    }
+    responses
 }
 
 #[cfg(test)]

@@ -99,6 +99,10 @@ struct ModuleArgs {
     controllers: Vec<Type>,
     exports: Vec<Export>,
     middlewares: Vec<Type>,
+    /// Tower layers, each passed to `ModuleDef::layer`.
+    layers: Vec<Expr>,
+    /// A `fn(&mut ModuleDef)` called last, for every builder call the options do not cover.
+    extend: Option<Expr>,
 }
 
 impl Parse for ModuleArgs {
@@ -128,10 +132,24 @@ impl Parse for ModuleArgs {
                     input.parse::<Token![=]>()?;
                     args.middlewares = parse_bracketed(input)?;
                 }
+                "layers" => {
+                    input.parse::<Token![=]>()?;
+                    args.layers = parse_bracketed(input)?;
+                }
+                "extend" => {
+                    input.parse::<Token![=]>()?;
+                    if args.extend.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            key,
+                            "`extend` is given twice; call the other function from the first",
+                        ));
+                    }
+                    args.extend = Some(input.parse()?);
+                }
                 _ => {
                     return Err(syn::Error::new_spanned(
                         key,
-                        "unknown module option; expected `imports`, `providers`, `controllers`, `exports`, `middlewares` or `global`",
+                        "unknown module option; expected `imports`, `providers`, `controllers`, `exports`, `middlewares`, `layers`, `extend` or `global`",
                     ));
                 }
             }
@@ -161,6 +179,14 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
         .middlewares
         .iter()
         .map(|middleware| quote!(m.middleware::<#middleware>();));
+    let layers = args.layers.iter().map(|layer| quote!(m.layer(#layer);));
+    // Coerced to a function pointer first, so a wrong signature is reported on the option.
+    let extend = args.extend.as_ref().map(|extend| {
+        quote! {
+            let __extend: fn(&mut ::hornero::ModuleDef) = #extend;
+            __extend(m);
+        }
+    });
     let exports = args.exports.iter().map(|export| match export {
         Export::Provider(ty) => match qualified_args(ty) {
             Some((ty, qualifier)) => quote!(m.export_qualified::<#ty, #qualifier>();),
@@ -181,7 +207,9 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
                 #(#providers)*
                 #(#controllers)*
                 #(#middlewares)*
+                #(#layers)*
                 #(#exports)*
+                #extend
             }
         }
     })

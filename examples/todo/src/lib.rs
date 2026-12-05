@@ -20,5 +20,5 @@ pub fn hornero() -> Hornero {
     Hornero::new(app::AppModule)
         .layer(TraceLayer::new_for_http())
         .interceptor::<common::LoggingInterceptor>()
-        .error_renderer(common::problem)
+        .error_renderer::<common::ProblemWithRoute>()
 }

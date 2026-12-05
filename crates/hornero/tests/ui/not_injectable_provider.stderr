@@ -13,20 +13,12 @@ help: the trait `Injectable` is not implemented for `Plain`
 3 | struct Plain;
   | ^^^^^^^^^^^^
   = note: add `#[derive(Injectable)]` to the struct, `#[injectable]` to an impl block with a `new` constructor, or implement `hornero::Injectable` by hand
-help: the following other types implement trait `Provide`
- --> $WORKSPACE/crates/hornero-core/src/di/module.rs
-  |
-  | impl<T: Injectable, Q: 'static> Provide for Qualified<T, Q> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Qualified<T, Q>`
-...
-  | impl<G: Guard + Injectable> Provide for AppGuard<G> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `AppGuard<G>`
-...
-  | impl<I: Interceptor + Injectable> Provide for AppInterceptor<I> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `AppInterceptor<I>`
-...
-  | impl<F: ExceptionFilter + Injectable> Provide for AppFilter<F> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `AppFilter<F>`
+  = help: the following other types implement trait `Provide`:
+            AppFilter<F>
+            AppGuard<G>
+            AppInterceptor<I>
+            AppMiddleware<M>
+            Qualified<T, Q>
   = note: required for `Plain` to implement `Provide`
 note: required by a bound in `ModuleDef::provide`
  --> $WORKSPACE/crates/hornero-core/src/di/module.rs

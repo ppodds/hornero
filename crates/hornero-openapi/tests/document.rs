@@ -4,7 +4,7 @@
 use hornero::axum::extract::Multipart;
 use hornero::axum::http::request::Parts;
 use hornero::openapi::{
-    ApiSecurity, IntoParams, OpenApiConfig, SecurityScheme, ToSchema, document, warnings,
+    ApiErrors, ApiSecurity, IntoParams, OpenApiConfig, SecurityScheme, ToSchema, document, warnings,
 };
 use hornero::prelude::*;
 use hornero::{BoxError, Key, Metadata, Resolver, RouteInfo};
@@ -744,6 +744,147 @@ fn enhancers_sharing_a_scheme_require_the_scopes_of_each() {
         doc["paths"]["/scoped"]["post"]["security"],
         json!([{ "bearer": ["profile", "todos:read", "todos:write"] }])
     );
+}
+
+// --- error responses from exception filters ----------------------------------------------------
+
+#[allow(dead_code)] // no handler here raises it: only its filter is documented
+#[derive(Debug)]
+enum OrderError {
+    Missing,
+    Taken,
+}
+
+impl std::fmt::Display for OrderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OrderError::Missing => "missing",
+            OrderError::Taken => "taken",
+        })
+    }
+}
+
+impl std::error::Error for OrderError {}
+
+#[derive(Injectable)]
+struct OrderErrorFilter;
+
+impl ExceptionFilter for OrderErrorFilter {
+    type Error = OrderError;
+
+    async fn catch(&self, err: &OrderError, _: &RouteContext) -> HttpError {
+        match err {
+            OrderError::Missing => HttpError::not_found("no such order"),
+            OrderError::Taken => HttpError::conflict("the order was taken"),
+        }
+    }
+}
+
+impl ApiErrors for OrderErrorFilter {
+    fn responses() -> Vec<(u16, &'static str)> {
+        vec![(404, "No order has this id"), (409, "The order was taken")]
+    }
+}
+
+/// A global filter written without macros, documented everywhere but on `/status`.
+struct StorageFilter;
+
+impl Injectable for StorageFilter {
+    fn dependencies() -> Vec<Key> {
+        Vec::new()
+    }
+    async fn construct(_: &Resolver) -> Result<Self, BoxError> {
+        Ok(StorageFilter)
+    }
+    fn describe(meta: &mut Metadata) {
+        hornero::openapi::describe_errors::<Self>(meta);
+    }
+}
+
+impl ExceptionFilter for StorageFilter {
+    type Error = std::io::Error;
+
+    async fn catch(&self, _: &std::io::Error, _: &RouteContext) -> HttpError {
+        HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "storage is unavailable")
+    }
+}
+
+impl ApiErrors for StorageFilter {
+    fn responses() -> Vec<(u16, &'static str)> {
+        vec![
+            (503, "Storage is unavailable"),
+            (404, "No file has this name"),
+        ]
+    }
+
+    fn applies(route: &RouteInfo) -> bool {
+        route.path() != "/status"
+    }
+}
+
+#[controller("/orders")]
+#[filters(OrderErrorFilter)]
+struct OrderController;
+
+#[routes]
+impl OrderController {
+    #[get("/{id}")]
+    async fn find(&self, Path(_id): Path<u64>) -> Result<String, HttpError> {
+        Ok(String::new())
+    }
+
+    #[post("/{id}/claim")]
+    #[api_response(409, description = "Someone else claimed it first")]
+    async fn claim(&self, Path(_id): Path<u64>) -> &'static str {
+        "claimed"
+    }
+}
+
+#[controller("/status")]
+struct StatusController;
+
+#[routes]
+impl StatusController {
+    #[get("/")]
+    async fn status(&self) -> &'static str {
+        "ok"
+    }
+}
+
+#[module(controllers = [OrderController, StatusController])]
+struct OrderModule;
+
+#[test]
+fn exception_filters_document_the_errors_they_answer_with() {
+    let routes = Hornero::new(OrderModule)
+        .filter::<StorageFilter>()
+        .routes()
+        .unwrap();
+    let doc = json_of(&document(&routes, &config()));
+
+    let find = &doc["paths"]["/orders/{id}"]["get"]["responses"];
+    // Both filters document a 404: the controller's is tried first, so it wins.
+    assert_eq!(find["404"]["description"], "No order has this id");
+    assert_eq!(
+        find["404"]["content"]["application/problem+json"]["schema"]["$ref"],
+        "#/components/schemas/ProblemDetails"
+    );
+    assert_eq!(find["409"]["description"], "The order was taken");
+    assert_eq!(find["503"]["description"], "Storage is unavailable");
+
+    // The handler's own `#[api_response]` wins over a filter's.
+    assert_eq!(
+        doc["paths"]["/orders/{id}/claim"]["post"]["responses"]["409"]["description"],
+        "Someone else claimed it first"
+    );
+
+    // `applies` keeps the global filter off `/status`, which has no filter of its own.
+    let status = &doc["paths"]["/status"]["get"]["responses"];
+    assert!(
+        status["503"].is_null() && status["404"].is_null(),
+        "{status}"
+    );
+    assert!(warnings(&routes, &config()).is_empty());
 }
 
 // --- what cannot be inferred -------------------------------------------------------------------

@@ -59,6 +59,8 @@ pub struct TestAppBuilder { /* ... */ }
 | `fn override_guard<G>(self, guard: impl Guard) -> Self` | 以 `guard` 取代所有用到 guard `G` 的地方 |
 | `fn override_interceptor<I>(self, interceptor: impl Interceptor) -> Self` | 同上，interceptor |
 | `fn override_filter<F>(self, filter: impl ExceptionFilter) -> Self` | 同上，exception filter |
+| `fn override_middleware<M>(self, middleware: impl Middleware) -> Self` | 同上，DI middleware：不論在 `Hornero`、模組的 `middlewares` 或 `AppMiddleware<M>` 註冊 |
+| `fn override_error_renderer<R>(self, renderer: impl ErrorRenderer) -> Self` | 以 `renderer` 取代 `Hornero::error_renderer::<R>()` 註冊的 renderer |
 | `fn override_extractor<E: Extractor>(self, extractor: impl Extractor<Output = E::Output>) -> Self` | 以 `Output` 相同的 `extractor` 取代所有 `Extracted<E>` 參數 |
 | `fn configure(self, f: impl FnOnce(Hornero) -> Hornero) -> Self` | 任何其他 `Hornero` 設定：全域 enhancer、layer、`global_prefix` |
 | `async fn build(self) -> Result<TestApp, BootError>` | 驗證並啟動應用 |
@@ -81,7 +83,7 @@ pub struct TestClient { /* ... */ }
 | `fn with_header(self, name: &str, value: &str) -> Self` | 這個 client 送出的每個 request 都帶上這個 header |
 | `fn with_bearer(self, token: &str) -> Self` | `with_header("authorization", "Bearer {token}")` |
 | `fn request(&self, method: Method, path: &str) -> TestRequest` | 任意 method 的 request |
-| `fn get` / `post` / `put` / `patch` / `delete(&self, path: &str) -> TestRequest` | `request` 的簡寫 |
+| `fn get` / `post` / `put` / `patch` / `delete` / `head` / `options(&self, path: &str) -> TestRequest` | `request` 的簡寫 |
 
 `path` 可以包含 query string，例如 `"/todos?done=true"`。無效的路徑、header 名稱或 header 值會直接 panic，因為那是測試本身寫錯。
 

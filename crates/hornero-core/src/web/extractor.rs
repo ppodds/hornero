@@ -75,6 +75,8 @@ impl<E: Extractor> Deref for Extracted<E> {
 }
 
 impl<E: Extractor + Injectable> HandlerParam<ViaExtractor> for Extracted<E> {
+    type Slot = Arc<dyn ErasedExtractor<E::Output>>;
+
     fn declare(route: &mut RouteDef) {
         let slot = extractor_slot_key::<E>();
         if !route.extractors.iter().any(|e| e.slot_key == slot) {
@@ -82,12 +84,11 @@ impl<E: Extractor + Injectable> HandlerParam<ViaExtractor> for Extracted<E> {
         }
     }
 
-    async fn extract(parts: &mut Parts) -> Result<Self, Rejection> {
-        let extractor = parts
-            .extensions
-            .get::<RouteExtractors>()
-            .expect("a route carries the extractors its handler declares")
-            .get::<E::Output>(extractor_slot_key::<E>());
+    fn slot(extractors: &RouteExtractors) -> Self::Slot {
+        extractors.get::<E::Output>(extractor_slot_key::<E>())
+    }
+
+    async fn extract(parts: &mut Parts, extractor: &Self::Slot) -> Result<Self, Rejection> {
         Ok(Self(extractor.extract(parts).await?))
     }
 }
@@ -103,17 +104,18 @@ impl<E: Extractor> ErasedExtractor<E::Output> for E {
     }
 }
 
-/// The extractor slots of one route. Handlers run with the state `()`, so these reach the
-/// parameters through the request extensions.
-#[derive(Clone)]
-pub(crate) struct RouteExtractors(Arc<[(Key, Instance)]>);
+/// The extractor slots of one route, handed to its handler's parameters once, when the route is
+/// assembled: each `Extracted<E>` keeps its own, so no request looks one up.
+#[doc(hidden)]
+pub struct RouteExtractors(Vec<(Key, Instance)>);
 
 impl RouteExtractors {
     pub(crate) fn new(slots: Vec<(Key, Instance)>) -> Self {
-        Self(slots.into())
+        Self(slots)
     }
 
     fn get<O: 'static>(&self, slot: Key) -> Arc<dyn ErasedExtractor<O>> {
+        // `Extracted::declare` gave the route this slot, so assembly always finds it.
         self.0
             .iter()
             .find(|(key, _)| *key == slot)

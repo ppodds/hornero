@@ -29,7 +29,8 @@ pub(crate) struct GlobalEnhancers {
     pub(crate) interceptors: Vec<EnhancerRef>,
     pub(crate) filters: Vec<EnhancerRef>,
     pub(crate) middlewares: Vec<EnhancerRef>,
-    pub(crate) renderer: Option<crate::web::chain::ErrorRenderer>,
+    /// Registered with `Hornero::error_renderer`; problem+json without one.
+    pub(crate) renderer: Option<EnhancerRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +175,7 @@ impl Graph {
             .collect(root, &mut Vec::new())
             .expect("the root module cannot be part of an import cycle");
         graph.label_instances();
+        graph.check_enhancer_lists(global);
         graph.report_undeclared_identities();
         graph.check_global_enhancers();
         graph.compute_exports();
@@ -186,6 +188,7 @@ impl Graph {
             .chain(&global.interceptors)
             .chain(&global.filters)
             .chain(&global.middlewares)
+            .chain(&global.renderer)
         {
             graph.ensure_slot(root, enhancer);
         }
@@ -241,23 +244,29 @@ impl Graph {
     /// Lists every controller route, with the guards that run for it in the order `assemble`
     /// runs them, and provides the table from the core module as `Arc<Routes>`.
     fn add_route_table(&mut self, prefix: &str, global: &GlobalEnhancers) {
-        let global_guards: Vec<EnhancerInfo> = global
-            .guards
-            .iter()
-            .chain(
-                self.app_enhancers
-                    .iter()
-                    .filter(|(_, enhancer)| enhancer.kind == EnhancerKind::Guard)
-                    .map(|(_, enhancer)| enhancer),
-            )
-            .map(EnhancerRef::info)
-            .collect();
+        // Registered on `Hornero` first, then declared by modules: the order they run in.
+        let globals = |registered: &[EnhancerRef], kind: EnhancerKind| -> Vec<EnhancerInfo> {
+            registered
+                .iter()
+                .chain(
+                    self.app_enhancers
+                        .iter()
+                        .filter(|(_, enhancer)| enhancer.kind == kind)
+                        .map(|(_, enhancer)| enhancer),
+                )
+                .map(EnhancerRef::info)
+                .collect()
+        };
+        let global_guards = globals(&global.guards, EnhancerKind::Guard);
+        let global_filters = globals(&global.filters, EnhancerKind::Filter);
 
         let mut routes = Vec::new();
         for module in &self.modules {
             for (_, controller) in &module.controllers {
                 let controller_guards: Vec<EnhancerInfo> =
                     controller.guards.iter().map(EnhancerRef::info).collect();
+                let controller_filters: Vec<EnhancerInfo> =
+                    controller.filters.iter().map(EnhancerRef::info).collect();
                 for route in &controller.routes {
                     let mut meta = controller.meta.clone();
                     meta.extend(&route.meta);
@@ -273,6 +282,14 @@ impl Graph {
                             .cloned()
                             .chain(controller_guards.iter().cloned())
                             .chain(route.guards.iter().map(EnhancerRef::info))
+                            .collect(),
+                        // Most specific first, as `RouteChain` tries them.
+                        filters: route
+                            .filters
+                            .iter()
+                            .map(EnhancerRef::info)
+                            .chain(controller_filters.iter().cloned())
+                            .chain(global_filters.iter().cloned())
                             .collect(),
                         extractors: route.extractors.iter().map(EnhancerRef::info).collect(),
                     });
@@ -403,10 +420,16 @@ impl Graph {
                 .iter()
                 .any(|(module, e)| *module == idx && e.slot_key == enhancer.slot_key);
             if duplicate {
-                self.problems.push(Problem::DuplicateProvider {
-                    provider: enhancer.token_name(),
-                    module: self.modules[idx].name.clone(),
+                // Reported once, however many repeats.
+                let enhancer = enhancer.token_name();
+                let list = format!("the providers of {}", self.modules[idx].name);
+                let reported = self.problems.iter().any(|problem| {
+                    matches!(problem, Problem::DuplicateEnhancer { enhancer: e, list: l } if *e == enhancer && *l == list)
                 });
+                if !reported {
+                    self.problems
+                        .push(Problem::DuplicateEnhancer { enhancer, list });
+                }
                 continue;
             }
             self.app_enhancers.push((idx, enhancer));
@@ -450,6 +473,66 @@ impl Graph {
                 module.name = label;
             }
         }
+    }
+
+    /// Every list of enhancers names each enhancer once: a repeated entry would run twice. Lists
+    /// at different levels (a controller's and a handler's guards, `Hornero::guard` and
+    /// `AppGuard`) may repeat each other.
+    fn check_enhancer_lists(&mut self, global: &GlobalEnhancers) {
+        let mut lists: Vec<(String, &[EnhancerRef])> = vec![
+            ("the guards registered on Hornero".into(), &global.guards),
+            (
+                "the interceptors registered on Hornero".into(),
+                &global.interceptors,
+            ),
+            ("the filters registered on Hornero".into(), &global.filters),
+            (
+                "the middlewares registered on Hornero".into(),
+                &global.middlewares,
+            ),
+        ];
+        for module in &self.modules {
+            lists.push((
+                format!("the middlewares of {}", module.name),
+                &module.middlewares,
+            ));
+            for (_, controller) in &module.controllers {
+                let name = &controller.name;
+                lists.push((format!("the guards of {name}"), &controller.guards));
+                lists.push((
+                    format!("the interceptors of {name}"),
+                    &controller.interceptors,
+                ));
+                lists.push((format!("the filters of {name}"), &controller.filters));
+                for route in &controller.routes {
+                    let name = format!("{name}::{}", route.name);
+                    lists.push((format!("the guards of {name}"), &route.guards));
+                    lists.push((format!("the interceptors of {name}"), &route.interceptors));
+                    lists.push((format!("the filters of {name}"), &route.filters));
+                }
+            }
+        }
+        let mut problems = Vec::new();
+        for (list, enhancers) in lists {
+            for (index, enhancer) in enhancers.iter().enumerate() {
+                let first = enhancers
+                    .iter()
+                    .position(|e| e.slot_key == enhancer.slot_key)
+                    .expect("the enhancer is in its own list");
+                let second = enhancers[first + 1..]
+                    .iter()
+                    .position(|e| e.slot_key == enhancer.slot_key)
+                    .map(|offset| first + 1 + offset);
+                // Reported at its second entry, once however many repeats.
+                if second == Some(index) {
+                    problems.push(Problem::DuplicateEnhancer {
+                        enhancer: enhancer.name.clone(),
+                        list: list.clone(),
+                    });
+                }
+            }
+        }
+        self.problems.extend(problems);
     }
 
     fn report_undeclared_identities(&mut self) {
@@ -523,7 +606,7 @@ impl Graph {
             o.used = true;
             def = o.def.clone();
         }
-        let invalid = def.invalid.clone();
+        let misuse = def.misuse();
         self.nodes.push(Node {
             def,
             module,
@@ -534,10 +617,11 @@ impl Graph {
             preset: false,
         });
         let node = self.nodes.len() - 1;
-        if let Some(reason) = invalid {
+        if let Some(misuse) = misuse {
             self.problems.push(Problem::InvalidProvider {
                 provider: self.describe(node),
-                reason,
+                reason: misuse.reason,
+                hint: misuse.hint,
             });
         }
         node

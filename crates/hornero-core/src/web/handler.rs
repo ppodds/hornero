@@ -3,12 +3,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::extract::{FromRequest, FromRequestParts, Request};
-use axum::http::header;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 
 use super::chain::Endpoint;
 use super::controller::RouteDef;
+use super::extractor::RouteExtractors;
 use crate::error::HttpError;
 
 /// Closures usable as controller handlers: `Fn(Arc<C>, T1, ..., Tn) -> impl Future<Output: IntoResponse>`,
@@ -28,8 +28,10 @@ pub trait RouteHandler<C, Args>: Clone + Send + Sync + 'static {
     #[doc(hidden)]
     fn declare(route: &mut RouteDef);
 
+    /// The handler, with what each parameter needs from the route (its extractor slots)
+    /// resolved once, here, so no request looks anything up.
     #[doc(hidden)]
-    fn into_endpoint(self, this: Arc<C>) -> Endpoint;
+    fn into_endpoint(self, this: Arc<C>, extractors: &RouteExtractors) -> Endpoint;
 }
 
 /// Why a parameter could not be extracted.
@@ -48,30 +50,12 @@ impl From<HttpError> for Rejection {
 }
 
 impl Rejection {
-    /// Reads an axum rejection: the `HttpError` it carries, else its status, text and headers.
-    async fn read(mut response: Response) -> Self {
-        if let Some(err) = HttpError::take_from(&mut response) {
-            return Self::Error(err);
+    /// Reads an axum rejection; see [`HttpError::from_rejection`].
+    async fn read(response: Response) -> Self {
+        match HttpError::from_rejection(response).await {
+            Ok(err) => Self::Error(err),
+            Err(answer) => Self::Answer(answer),
         }
-        let status = response.status();
-        if !(status.is_client_error() || status.is_server_error()) {
-            return Self::Answer(response);
-        }
-        let (parts, body) = response.into_parts();
-        // An encoded body (gzip, say) is not text.
-        let text = if parts.headers.contains_key(header::CONTENT_ENCODING) {
-            None
-        } else {
-            axum::body::to_bytes(body, 64 * 1024).await.ok()
-        };
-        let message = match text {
-            Some(bytes) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).into_owned(),
-            _ => status
-                .canonical_reason()
-                .unwrap_or("invalid request")
-                .to_owned(),
-        };
-        Self::Error(HttpError::new(status, message).with_response_headers(parts.headers))
     }
 }
 
@@ -98,13 +82,26 @@ pub struct ViaParts<V>(PhantomData<V>);
 /// handler's signature alone says which providers its route needs, whoever wrote the route.
 #[doc(hidden)]
 pub trait HandlerParam<Via>: Sized {
+    /// What the parameter takes from its route, resolved when the route is assembled: the slot of
+    /// an `Extracted<E>`, nothing for an axum extractor.
+    type Slot: Send + Sync + 'static;
+
     fn declare(_route: &mut RouteDef) {}
 
-    fn extract(parts: &mut Parts) -> impl Future<Output = Result<Self, Rejection>> + Send;
+    fn slot(extractors: &RouteExtractors) -> Self::Slot;
+
+    fn extract(
+        parts: &mut Parts,
+        slot: &Self::Slot,
+    ) -> impl Future<Output = Result<Self, Rejection>> + Send;
 }
 
 impl<T: FromRequestParts<()>> HandlerParam<ViaAxum> for T {
-    async fn extract(parts: &mut Parts) -> Result<Self, Rejection> {
+    type Slot = ();
+
+    fn slot(_: &RouteExtractors) {}
+
+    async fn extract(parts: &mut Parts, _: &()) -> Result<Self, Rejection> {
         // Turn the rejection into a `Response` before awaiting: `T::Rejection` need not be `Send`.
         let rejection = match T::from_request_parts(parts, &()).await {
             Ok(value) => return Ok(value),
@@ -117,24 +114,42 @@ impl<T: FromRequestParts<()>> HandlerParam<ViaAxum> for T {
 /// A handler's last parameter, which may consume the body.
 #[doc(hidden)]
 pub trait LastHandlerParam<Via>: Sized {
+    /// See [`HandlerParam::Slot`].
+    type Slot: Send + Sync + 'static;
+
     fn declare(_route: &mut RouteDef) {}
 
-    fn extract(request: Request) -> impl Future<Output = Result<Self, Rejection>> + Send;
+    fn slot(extractors: &RouteExtractors) -> Self::Slot;
+
+    fn extract(
+        request: Request,
+        slot: &Self::Slot,
+    ) -> impl Future<Output = Result<Self, Rejection>> + Send;
 }
 
 impl<T: HandlerParam<V>, V> LastHandlerParam<ViaParts<V>> for T {
+    type Slot = T::Slot;
+
     fn declare(route: &mut RouteDef) {
         <T as HandlerParam<V>>::declare(route);
     }
 
-    async fn extract(request: Request) -> Result<Self, Rejection> {
+    fn slot(extractors: &RouteExtractors) -> T::Slot {
+        <T as HandlerParam<V>>::slot(extractors)
+    }
+
+    async fn extract(request: Request, slot: &T::Slot) -> Result<Self, Rejection> {
         let (mut parts, _) = request.into_parts();
-        <T as HandlerParam<V>>::extract(&mut parts).await
+        <T as HandlerParam<V>>::extract(&mut parts, slot).await
     }
 }
 
 impl<T: FromRequest<()>> LastHandlerParam<ViaBody> for T {
-    async fn extract(request: Request) -> Result<Self, Rejection> {
+    type Slot = ();
+
+    fn slot(_: &RouteExtractors) {}
+
+    async fn extract(request: Request, _: &()) -> Result<Self, Rejection> {
         let rejection = match T::from_request(request, &()).await {
             Ok(value) => return Ok(value),
             Err(rejection) => rejection.into_response(),
@@ -162,7 +177,7 @@ where
 {
     fn declare(_route: &mut RouteDef) {}
 
-    fn into_endpoint(self, this: Arc<C>) -> Endpoint {
+    fn into_endpoint(self, this: Arc<C>, _: &RouteExtractors) -> Endpoint {
         Arc::new(move |_req: Request| {
             let handler = self.clone();
             let this = this.clone();
@@ -190,17 +205,25 @@ macro_rules! impl_route_handler {
                 <$last as LastHandlerParam<$last_via>>::declare(route);
             }
 
-            fn into_endpoint(self, this: Arc<C>) -> Endpoint {
+            fn into_endpoint(self, this: Arc<C>, extractors: &RouteExtractors) -> Endpoint {
+                let slots = Arc::new((
+                    $(<$ty as HandlerParam<$via>>::slot(extractors),)*
+                    <$last as LastHandlerParam<$last_via>>::slot(extractors),
+                ));
                 Arc::new(move |req: Request| {
                     let handler = self.clone();
                     let this = this.clone();
+                    let slots = slots.clone();
                     Box::pin(async move {
                         let args = async {
+                            // Each parameter's slot, under the name its value takes below.
+                            let ($($ty,)* $last,) = &*slots;
                             #[allow(unused_mut)]
                             let (mut parts, body) = req.into_parts();
-                            $(let $ty = <$ty as HandlerParam<$via>>::extract(&mut parts).await?;)*
+                            $(let $ty = <$ty as HandlerParam<$via>>::extract(&mut parts, $ty).await?;)*
                             let $last = <$last as LastHandlerParam<$last_via>>::extract(
                                 Request::from_parts(parts, body),
+                                $last,
                             )
                             .await?;
                             Ok::<_, Rejection>(($($ty,)* $last,))

@@ -311,7 +311,7 @@ async fn modules_imported_twice_are_instantiated_once() {
         m.import(Left).import(Right);
     });
     let before = COUNTED_BUILDS.load(Ordering::SeqCst);
-    Hornero::new(App).build().await.unwrap();
+    let _app = Hornero::new(App).build().await.unwrap();
     assert_eq!(COUNTED_BUILDS.load(Ordering::SeqCst) - before, 1);
 }
 
@@ -1017,6 +1017,35 @@ fn with_hooks_on_the_wrong_type_is_a_bootstrap_error() {
     let err = Hornero::new(App).validate().unwrap_err();
     assert_eq!(err.problems().len(), 1, "{err}");
     insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn a_transient_value_is_a_bootstrap_error() {
+    // A value is one instance: transient would silently share it.
+    module!(App, |m| {
+        m.provider(ProviderDef::value(Mailer()).scope(Scope::Transient));
+    });
+    let err = Hornero::new(App).validate().unwrap_err();
+    assert_eq!(err.problems().len(), 1, "{err}");
+    insta::assert_snapshot!(err.to_string());
+
+    // Checked on the final scope, whatever the order of the builder calls.
+    module!(Settled, |m| {
+        m.provider(
+            ProviderDef::value(Mailer())
+                .scope(Scope::Transient)
+                .scope(Scope::Singleton),
+        );
+    });
+    Hornero::new(Settled).validate().unwrap();
+
+    // A factory builds a fresh instance for each consumer, so it may be transient.
+    module!(Factory, |m| {
+        m.provider(
+            ProviderDef::factory(|| async { Ok::<_, BoxError>(Mailer()) }).scope(Scope::Transient),
+        );
+    });
+    Hornero::new(Factory).validate().unwrap();
 }
 
 // --- re-exported modules -------------------------------------------------------------------

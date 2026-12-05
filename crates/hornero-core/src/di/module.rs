@@ -14,7 +14,7 @@ use super::key::Key;
 use super::provider::{FactoryFn, ProviderDef};
 use crate::util::short_type_name;
 use crate::web::controller::{Controller, ControllerDef, ControllerEntry};
-use crate::web::enhancer::{AppFilter, AppGuard, AppInterceptor, EnhancerRef};
+use crate::web::enhancer::{AppFilter, AppGuard, AppInterceptor, AppMiddleware, EnhancerRef};
 use crate::web::filter::ExceptionFilter;
 use crate::web::guard::Guard;
 use crate::web::interceptor::Interceptor;
@@ -140,7 +140,8 @@ pub struct ModuleDef {
 
 /// What [`ModuleDef::provide`] and `#[module(providers = [..])]` accept: any [`Injectable`] type,
 /// registered as a class provider, [`Qualified<T, Q>`] for a class provider of `T` under the
-/// qualifier `Q`, or a global-enhancer token such as [`AppGuard<G>`](crate::AppGuard).
+/// qualifier `Q`, or a global-enhancer token such as [`AppGuard<G>`](crate::AppGuard) or
+/// [`AppMiddleware<M>`](crate::AppMiddleware).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not injectable",
     note = "add `#[derive(Injectable)]` to the struct, `#[injectable]` to an impl block with a `new` constructor, or implement `hornero::Injectable` by hand"
@@ -180,6 +181,12 @@ impl<F: ExceptionFilter + Injectable> Provide for AppFilter<F> {
     }
 }
 
+impl<M: Middleware + Injectable> Provide for AppMiddleware<M> {
+    fn register(m: &mut ModuleDef) {
+        m.app_enhancers.push(EnhancerRef::middleware::<M>());
+    }
+}
+
 impl ModuleDef {
     /// Makes this module's exports visible to every module without importing it.
     pub fn global(&mut self) -> &mut Self {
@@ -194,8 +201,8 @@ impl ModuleDef {
     }
 
     /// Registers `T` as a class provider (`Qualified<T, Q>` registers `T` under the qualifier
-    /// `Q`), or, for `AppGuard<G>`, `AppInterceptor<I>` and `AppFilter<F>`, registers a global
-    /// enhancer resolved in this module.
+    /// `Q`), or, for `AppGuard<G>`, `AppInterceptor<I>`, `AppFilter<F>` and `AppMiddleware<M>`,
+    /// registers a global enhancer resolved in this module.
     pub fn provide<T: Provide>(&mut self) -> &mut Self {
         T::register(self);
         self
@@ -251,7 +258,8 @@ impl ModuleDef {
         self
     }
 
-    /// Adds a DI-aware middleware that wraps this module's controllers.
+    /// Adds a DI-aware middleware that wraps this module's controllers and mounts. To wrap the
+    /// whole application from a module, provide [`AppMiddleware<M>`](crate::AppMiddleware).
     pub fn middleware<M: Middleware + Injectable>(&mut self) -> &mut Self {
         self.middlewares.push(EnhancerRef::middleware::<M>());
         self

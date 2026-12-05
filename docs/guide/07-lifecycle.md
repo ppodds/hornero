@@ -119,7 +119,7 @@ assert_eq!(
 
 第 3 步只取消 request。handler 自己 spawn 的 task（包括 upgrade 之後的 WebSocket 連線）不在其中，請讓它們監聽 `Shutdown`（見下方的背景工作寫法），並在 `on_module_destroy` 等它們停下來。不讀回應的 client 也可能讓連線撐過那 1 秒，第 4 步照常執行。
 
-位址無法綁定時（例如 port 已被占用），`listen` 會先執行第 4 步再回傳錯誤，`on_application_bootstrap` 啟動的背景任務不會遺留。回傳的仍是綁定的 `io::Error`（`kind()` 不變）；第 4 步的 hook 也失敗時，它的 `source()` 是 `ShutdownError`。
+位址無法綁定時（例如 port 已被占用），`listen` 會先執行第 4 步再回傳錯誤，`on_application_bootstrap` 啟動的背景任務不會遺留。回傳的仍是綁定的 `io::Error`（`kind()` 不變）；第 4 步的 hook 也失敗時，它的 `source()` 是 `ShutdownError`。`Hornero::listen` 與 `App::listen` 都是如此。
 
 handler 可以用 `ConnectInfo<SocketAddr>` 取得 client 位址；`serve` 與 `listen` 都會提供。
 
@@ -144,7 +144,28 @@ Hornero::new(AppModule)
 
 這個上限很重要：tokio 的訊號處理會取代 Ctrl-C 預設的終止行為，一個卡住的 SSE 串流或慢 request 會讓 graceful shutdown 一直等下去，而且再按一次 Ctrl-C 也沒有用，沒有上限的話只剩 `kill -9`。
 
-要自己控制 listener 時，用 `build` 加 `serve`：
+位址是設定的一部分、要等 build 之後才讀得到時，先 `build`，再呼叫 `App::listen`。它和 `Hornero::listen` 做同樣的事，綁定失敗時一樣會先執行關閉 hook：
+
+```rust,no_run
+use hornero::prelude::*;
+
+/// 通常由 hornero-config 從設定檔載入
+struct ServerConfig {
+    address: String,
+}
+
+#[module(providers = [value(ServerConfig { address: "0.0.0.0:8080".into() })])]
+struct AppModule;
+
+#[tokio::main]
+async fn main() -> Result<(), BoxError> {
+    let app = Hornero::new(AppModule).build().await?;
+    let server = app.get::<ServerConfig>().expect("ServerConfig is provided");
+    app.listen(&server.address).await // 綁定失敗時先 close，再回傳錯誤
+}
+```
+
+要自己綁定 listener 時，用 `build` 加 `serve`。這時綁定失敗要自己先 `close`：init hook 已經執行過，直接用 `?` 回傳會 drop 掉 `App`，關閉 hook 就不會執行。關閉也失敗時，回傳的仍是綁定錯誤，關閉的錯誤寫進 log（`App::listen` 則把它附為綁定錯誤的 source）。
 
 ```rust,no_run
 use hornero::prelude::*;
@@ -156,7 +177,16 @@ struct AppModule;
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let app = Hornero::new(AppModule).build().await?;
-    let listener = TcpListener::bind("0.0.0.0:8080").await?;
+    let listener = match TcpListener::bind("0.0.0.0:8080").await {
+        Ok(listener) => listener,
+        Err(err) => {
+            // 先執行關閉 hook；它的失敗不蓋過綁定錯誤
+            if let Err(cleanup) = app.close().await {
+                tracing::error!(error = %cleanup, "closing after a failed bind failed too");
+            }
+            return Err(err.into());
+        }
+    };
     app.serve(listener).await // 和 listen 一樣：處理訊號、graceful shutdown、執行關閉 hook
 }
 ```

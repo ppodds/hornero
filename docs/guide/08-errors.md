@@ -21,8 +21,9 @@ hornero 有兩種錯誤：
 | `HttpError::new(status, msg)` | 任意 |
 | `HttpError::from_boxed(err)` | 500，`err` 成為內部原因 |
 | `?` 或 `HttpError::from(err)` | 由處理 `err` 型別的 [exception filter](#domain-error) 決定，沒有就是 500；axum 自己的 rejection（`JsonRejection`、`QueryRejection` 等，以及組成它們的 `JsonSyntaxError`、`FailedToDeserializeQueryString` 等）保留原本的狀態碼 |
+| `HttpError::raise(err)` | 和 `?` 相同，給 `?` 轉換不了的 `BoxError`：由處理 box 裡那個型別的 filter 決定，見 [`BoxError` 與 `raise`](#boxerror-與-raise) |
 
-前面幾種是**回答**：錯誤本身就是要給 client 的回應，原樣渲染，exception filter 看不到。最後一列是**拋出**：`?` 帶著原始的 domain error 去找處理它型別的 filter，由 filter 決定狀態碼，原始錯誤保留為內部原因。
+前面幾種是**回答**：錯誤本身就是要給 client 的回應，原樣渲染，exception filter 看不到。最後兩列是**拋出**：帶著原始的 domain error 去找處理它型別的 filter，由 filter 決定狀態碼，原始錯誤保留為內部原因。`from_boxed` 和 `raise` 都收下一個 box、都是 500，差別就在這裡：`from_boxed` 是回答，`raise` 是拋出。
 
 | Builder | 用途 |
 |---|---|
@@ -62,7 +63,7 @@ guard、interceptor、extractor、handler   Err(HttpError)
         ▼
 exception filter      TodoError → HttpError::not_found(..)，原始錯誤保留為 source
         ▼
-renderer              Hornero::error_renderer，預設 problem+json；加上錯誤攜帶的 header
+renderer              Hornero::error_renderer::<R>()，預設 problem+json；加上錯誤攜帶的 header
         ▼
 middleware、tower layer、5xx log
 ```
@@ -108,6 +109,69 @@ ERROR unhandled core::num::error::ParseIntError: add an ExceptionFilter for it t
 ```
 
 這就是內建的 catch-all：框架不要求每條路由都掛上 filter，也不在啟動時檢查。預期中的失敗（找不到、衝突、權限不足）被當成 500 時，log 會指出是哪個型別，替它加一個 filter 即可，見下一節。
+
+### `BoxError` 與 `raise`
+
+`?` 靠的是 `impl<E: std::error::Error> From<E> for HttpError`，而 `BoxError`（`Box<dyn Error + Send + Sync>`）沒有實作 `Error`，所以回傳它的 service 不能直接 `?`。改用 `.map_err(HttpError::raise)?`：結果和 `?` 一樣是拋出，filter 比對的是 box 裡的具體型別，box 裡的 axum rejection 也一樣保留狀態碼。
+
+```rust
+use hornero::prelude::*;
+
+#[derive(Debug)]
+struct Missing(u32);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no row {}", self.0)
+    }
+}
+
+impl std::error::Error for Missing {}
+
+// 和框架的 factory、hook 一樣，錯誤一律裝箱
+async fn load(id: u32) -> Result<String, BoxError> {
+    Err(Box::new(Missing(id)))
+}
+
+#[derive(Injectable)]
+struct MissingFilter;
+
+impl ExceptionFilter for MissingFilter {
+    type Error = Missing; // box 裡的型別
+
+    async fn catch(&self, err: &Missing, _ctx: &RouteContext) -> HttpError {
+        HttpError::not_found(format!("row {} not found", err.0))
+    }
+}
+
+#[controller("/rows")]
+#[filters(MissingFilter)]
+struct RowController;
+
+#[routes]
+impl RowController {
+    #[get("/{id}")]
+    async fn find(&self, Path(id): Path<u32>) -> Result<String, HttpError> {
+        load(id).await.map_err(HttpError::raise) // `?` 轉換不了 BoxError
+    }
+}
+
+#[module(controllers = [RowController])]
+struct AppModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let app = hornero_testing::TestApp::new(AppModule).build().await.unwrap();
+let res = app.client().get("/rows/7").await;
+assert_eq!(res.status(), StatusCode::NOT_FOUND);
+assert_eq!(res.json::<serde_json::Value>()["detail"], "row 7 not found");
+# }
+```
+
+沒有 filter 處理時一樣是 500。box 看不出內層的型別，所以 log 寫成 `unhandled boxed error`，source chain 照常寫出；傳給 `raise` 的是具名型別時，寫出它的型別名稱。要直接回答 500、不讓 filter 看到時用 `HttpError::from_boxed(err)`。
+
+- **`anyhow::Error` 也能交給 `raise`，但 filter 比對不到**：anyhow 轉成 `BoxError` 時，box 裡是 anyhow 自己的包裝型別，不是原本的錯誤。要讓 filter 處理，先用 `err.downcast::<TodoError>()` 取回具體型別，對它用 `?`；取不回來的才 `raise`，成為 500，log 會提示先 downcast。
+- **字串不是 domain error**：`raise("..")` 或 `raise(String)` 在 box 裡是 std 私有的型別，filter 無法指名，一定是 500。要回答 500 請用 `HttpError::internal(..)`。
 
 ## Domain error
 
@@ -228,7 +292,7 @@ assert_eq!(res.json::<serde_json::Value>()["detail"], "internal server error"); 
 - filter 回傳的 `HttpError` 是回答，原始錯誤成為它的 source：interceptor、renderer 與 middleware 裡，`err.is::<TodoError>()` 與 `err.downcast_ref::<TodoError>()` 一定取得到它。回傳值自己設的 source 會被原始錯誤取代，所以 filter 自己的失敗（例如查詢翻譯失敗）請在 filter 裡記錄。
 - 每個錯誤最多轉換一次：filter 的回傳值不會再交給 filter，即使它是用 `HttpError::from` 建構的。
 - 拋出的錯誤外面加的 header（`([(SET_COOKIE, ..)], HttpError::from(err))` 的 tuple 或 `.with_header`）會保留到 filter 的回傳值上，同名時以外面加的為準，就像 tuple 包在回傳值外面；filter 只拿得到 domain error，沒辦法自己保留它們。狀態碼仍由 filter 決定。
-- 型別比對看的是 `?` 轉換的那個錯誤本身，不會往 source chain 裡找：如果 `TodoError` 被包在另一個錯誤型別裡，請替外層的型別寫 filter。
+- 型別比對看的是 `?` 轉換的那個錯誤本身，不會往 source chain 裡找：如果 `TodoError` 被包在另一個錯誤型別裡，請替外層的型別寫 filter。`HttpError::raise` 的 box 不算一層包裝：比對的是 box 裡的錯誤，見 [`BoxError` 與 `raise`](#boxerror-與-raise)。
 - 沒有 filter 處理時，錯誤成為不透露細節的 500 並寫進 log（見上一節）。被 filter 轉成 4xx 的錯誤不會留下 error log。
 - filter 只決定**狀態碼與訊息**，回應的格式由 [renderer](#統一錯誤格式) 決定，所以每個 filter 都不必重複格式。
 
@@ -238,18 +302,40 @@ assert_eq!(res.json::<serde_json::Value>()["detail"], "internal server error"); 
 
 ## 統一錯誤格式
 
-錯誤的格式由 **renderer** 決定：一個 `fn(&HttpError, &RouteContext) -> Response`，用 `Hornero::error_renderer` 設定，整個應用只有一個。沒有設定時渲染成 problem+json。
+錯誤的格式由 **renderer** 決定：實作 `ErrorRenderer` 的 provider，用 `Hornero::error_renderer::<R>()` 註冊，整個應用只有一個。它和 `Hornero::guard` 註冊的 guard 一樣在根模組解析，所以可以注入設定，例如依環境決定要不要顯示細節。沒有註冊時渲染成 problem+json（`ProblemJson`）。
 
-renderer 收到的是 filter 轉換之後的錯誤，負責路由上的**每一個**錯誤：handler、guard、interceptor、extractor 回傳的錯誤，以及 axum extractor 的 rejection（壞掉的 JSON、無法解析的路徑參數）。錯誤攜帶的 header 由 hornero 加上，renderer 不必自己複製：
+<!-- ignore: trait 簽章摘要，真正的定義在 hornero-core -->
+```rust,ignore
+pub trait ErrorRenderer: Send + Sync + 'static {
+    fn render(&self, err: &HttpError, route: Option<&RouteContext>) -> Response;
+}
+```
+
+renderer 收到的是 filter 轉換之後的錯誤，負責 hornero 回應的**每一個**錯誤：handler、guard、interceptor、extractor 回傳的錯誤，axum extractor 的 rejection（壞掉的 JSON、無法解析的路徑參數），以及不屬於任何路由的 404、405、panic 與關機逾時的 503（這四種的 `route` 是 `None`）。錯誤攜帶的 header 由 hornero 加上，renderer 不必自己複製：
 
 ```rust
 use hornero::prelude::*;
 use serde_json::json;
 
+/// 部署環境；開發時讓 client 看到錯誤的原因
+struct Environment {
+    debug: bool,
+}
+
 /// 應用的錯誤格式
-fn house_format(err: &HttpError, ctx: &RouteContext) -> Response {
-    let body = json!({ "error": err.message(), "route": ctx.path() });
-    (err.status(), Json(body)).into_response()
+#[derive(Injectable)]
+struct HouseFormat {
+    env: Arc<Environment>,
+}
+
+impl ErrorRenderer for HouseFormat {
+    fn render(&self, err: &HttpError, route: Option<&RouteContext>) -> Response {
+        let mut body = json!({ "error": err.message(), "route": route.map(RouteContext::path) });
+        if self.env.debug {
+            body["cause"] = json!(err.source().map(ToString::to_string));
+        }
+        (err.status(), Json(body)).into_response()
+    }
 }
 
 #[derive(Injectable)]
@@ -281,14 +367,18 @@ impl NoteController {
     }
 }
 
-#[module(controllers = [NoteController])]
+#[module(controllers = [NoteController], providers = [value(Environment { debug: false })])]
 struct AppModule;
 
 # #[tokio::main(flavor = "current_thread")]
 # async fn main() {
-let hornero = Hornero::new(AppModule).error_renderer(house_format);
+let hornero = Hornero::new(AppModule).error_renderer::<HouseFormat>();
 let app = hornero_testing::TestApp::from_hornero(hornero).build().await.unwrap();
 let client = app.client();
+
+// 沒有路由的 404：同一個格式，route 是 null
+let res = client.get("/nowhere").await;
+assert_eq!(res.json::<serde_json::Value>(), json!({ "error": "no route matches the request", "route": null }));
 
 // guard 的錯誤：格式來自 renderer，WWW-Authenticate 來自錯誤本身
 let res = client.post("/notes").await;
@@ -416,15 +506,16 @@ handler 需要同時用 `?` 處理 domain error 與其他錯誤時，這種做�
 4. 回應往外經過模組與全域的 middleware、tower layer。middleware 用 `HttpError::in_response(&response)` 讀得到錯誤。
 5. 在 hornero router 的最外層（所有全域 layer 之外），最終回應仍是 5xx 的錯誤寫進 log（包括 handler panic）。每個錯誤最多記錄一次。
 
-renderer 只負責路由上的錯誤。以下回應不經過路由，維持 problem+json：
+以下錯誤不屬於任何路由。它們也由 renderer 渲染，`route` 是 `None`：
 
 | 來源 | 回應 |
 |---|---|
 | 沒有路由符合 | 404 |
 | 路徑符合但 method 不符 | 405，保留 `Allow` header |
 | handler panic | 500，panic 訊息只寫 log。由 `CatchPanicLayer` 處理，它在全域 layer 與 middleware 的內側，回應仍會經過它們 |
-| middleware 回傳的 `HttpError` | 依 `HttpError` 的 `IntoResponse` 渲染 |
 | 關機逾時被取消的 request | 503 |
+
+middleware 回傳的 `HttpError` 是例外：middleware 自己把它轉成 `Response`（`IntoResponse`，problem+json），hornero 拿到的已經是回應，不會再交給 renderer。middleware 要用應用的格式時，請改在 guard 回傳錯誤。
 
 ## Bootstrap 錯誤
 
@@ -497,6 +588,7 @@ match &err.problems()[0] {
 | `AmbiguousDependency` | 同一層有多個來源 | 在本地提供，或只 import 其中一個 |
 | `AmbiguousReexport` | `export_module` 轉出的模組提供了同一型別的不同實例 | 在轉出的模組提供並 export 它（會遮蔽轉出的），或只從其中一個來源轉出；來源是同一模組型別的幾個實例時，只 import 一次並共用，或讓各實例的 provider 有自己的型別（例如泛型 tag） |
 | `DuplicateProvider` | 同一模組註冊了兩次同型別（且 qualifier 相同） | 給每個實例不同的 qualifier（`.qualified::<Q>()`），或用 newtype |
+| `DuplicateEnhancer` | 同一份清單列了兩次同一個 enhancer（`#[guards(G, G)]`、兩個 `AppGuard<G>`…） | 只留一個，見 [同一個 enhancer 列兩次](05-request-pipeline.md#註冊與解析) |
 | `CircularDependency` | provider 互相依賴 | 抽出共用的 provider，或用 channel / 事件解耦 |
 | `CircularImport` | 模組互相 import | 把共用部分移到第三個模組 |
 | `InvalidExport` | export 了自己沒有、也沒 import 的型別 | 註冊它，或 import export 它的模組 |
@@ -505,6 +597,7 @@ match &err.problems()[0] {
 | `DuplicateGlobalEnhancer` | 同一模組型別的多個實例宣告了同一個全域 enhancer | 改在只 import 一次的模組（例如根模組）宣告 |
 | `ScopeViolation` | 有 hook 的 provider 或 controller 宣告成 transient | 改成 singleton，見 [Scope 的限制](06-scopes.md#scope-的限制) |
 | `UnusedOverride` | override 了沒有任何模組提供的型別 | 修正型別，或移除 override |
+| `InvalidProvider` | provider 的註冊本身有誤：`with_hooks::<T>()` 的型別不符，或固定的值宣告成 transient | 照 hint 修正，見 [Scope 的限制](06-scopes.md#scope-的限制) |
 | `InvalidRoute` | 舊的 `:id` 語法、axum 不支援的 method、axum 拒絕的路由 | 改用 `{id}`；調整路徑 |
 | `DuplicateRoute` | 兩個 handler 處理同一個 method 與路徑 | 調整路徑或前綴 |
 | `Construction` | provider 建構失敗（factory 或建構函式回傳錯誤） | 檢查錯誤訊息，例如資料庫連不上、設定缺漏 |
