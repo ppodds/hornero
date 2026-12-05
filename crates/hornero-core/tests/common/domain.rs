@@ -106,6 +106,11 @@ pub async fn charge_boxed() -> Result<(), BoxError> {
     Ok(charge().await?)
 }
 
+/// A service that boxes its error type to keep its `Result` small.
+pub async fn find_todo_in_box(id: u32) -> Result<&'static str, Box<TodoError>> {
+    find_todo(id).await.map_err(Box::new)
+}
+
 /// An axum rejection that reached a service boxed: malformed JSON.
 pub async fn parse_boxed() -> Result<axum::Json<serde_json::Value>, BoxError> {
     use axum::extract::FromRequest;
@@ -137,6 +142,23 @@ impl Controller for DomainController {
             "boxed_todo",
             |_: Arc<Self>, Path(id): Path<u32>| async move {
                 let title = find_todo_boxed(id).await.map_err(HttpError::raise)?;
+                Ok::<_, HttpError>(title)
+            },
+        );
+        // A typed box, with `?` and with `raise`: the filter for the type inside it maps it.
+        c.get(
+            "/typed-box-todos/{id}",
+            "typed_box_todo",
+            |_: Arc<Self>, Path(id): Path<u32>| async move {
+                let title = find_todo_in_box(id).await?;
+                Ok::<_, HttpError>(title)
+            },
+        );
+        c.get(
+            "/raised-typed-box-todos/{id}",
+            "raised_typed_box_todo",
+            |_: Arc<Self>, Path(id): Path<u32>| async move {
+                let title = find_todo_in_box(id).await.map_err(HttpError::raise)?;
                 Ok::<_, HttpError>(title)
             },
         );

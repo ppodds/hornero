@@ -33,7 +33,7 @@ use crate::error::{ErrorExtension, HttpError};
 ///
 /// impl ErrorRenderer for HouseFormat {
 ///     fn render(&self, err: &HttpError, route: Option<&RouteContext>) -> Response {
-///         let handler = route.map(|route| route.handler);
+///         let handler = route.map(|route| route.handler());
 ///         let body = json!({ "error": err.message(), "handler": handler });
 ///         (err.status(), Json(body)).into_response()
 ///     }

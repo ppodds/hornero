@@ -20,7 +20,9 @@
 //! missing query parameter) becomes an `HttpError` with the extractor's status, read with
 //! [`HttpError::from_rejection`] as hornero reads any handler parameter's rejection. Both are
 //! answers: they render through the application's error renderer (problem+json by default), and
-//! exception filters do not see them.
+//! exception filters do not see them. An inner extractor that rejects with an `HttpError` gives
+//! that error as is, as it would as a handler parameter: a domain error it raised (with `?` or
+//! `HttpError::raise`) still reaches the exception filter for its type.
 
 #![warn(missing_docs)]
 

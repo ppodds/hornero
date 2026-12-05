@@ -290,7 +290,7 @@ impl Module for UsersModule {
 
 ### OpenAPI 推導只有 macro 提供
 
-開啟 `openapi` feature 時，`#[routes]` 與 `#[controller]` 從 handler 簽名、doc comment 與 `#[api_*]` 推導的文件放在 `hornero::openapi::__private` 的型別裡，不是公開 API。手寫 `impl Controller` 的路由仍然出現在文件裡（路徑、method、tag、guard 推導的 security、filter 推導的錯誤回應都來自路由表），但沒有參數、body 與回應的 schema；需要時用 `OpenApiConfig::modify` 補上，見 [OpenAPI](16-openapi.md)。`ApiSecurity`、`ApiErrors` 這類從 enhancer 推導的部分不受影響：手寫的 `Injectable` 呼叫 `describe_security` / `describe_errors` 即可。理由見 [ADR-0006](../adr/0006-openapi-inference.md)。
+開啟 `openapi` feature 時，`#[routes]` 與 `#[controller]` 從 handler 簽名、doc comment 與 `#[api_*]` 推導的文件放在 `hornero::openapi::__private` 的型別裡，不是公開 API。手寫 `impl Controller` 的路由仍然出現在文件裡（路徑、method、tag、以字串記錄的路徑參數、guard 推導的 security、filter 推導的錯誤回應都來自路由表），但沒有參數的型別、query 參數、body 與回應的 schema；需要時用 `OpenApiConfig::modify` 補上，見 [OpenAPI](16-openapi.md)。`ApiSecurity`、`ApiErrors` 這類從 enhancer 推導的部分不受影響：手寫的 `Injectable` 呼叫 `describe_security` / `describe_errors` 即可。理由見 [ADR-0006](../adr/0006-openapi-inference.md)。
 
 ## `ProviderDef`
 

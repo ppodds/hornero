@@ -25,7 +25,7 @@ hornero 已經知道兩件 utoipa 不知道的事：完整的路由表（global 
 - **security 從 guard 推導**：實作 `ApiSecurity` 的 guard 執行到的每一條路由都要求它的 scheme，`required(route)` 讓 guard 和 `can_activate` 的判斷一致（例如略過 `#[meta(Public)]`）。
 - **錯誤回應統一是 `ProblemDetails`**：hornero 的錯誤一律是 problem+json，所以 4xx、5xx 的 `#[api_response]` 不需要指定 body。（ADR-0008 之後應用可以用 renderer 換掉格式；文件推導不出新格式，換格式的應用以 `OpenApiConfig::modify` 改寫錯誤回應。）
 - **錯誤回應從 exception filter 推導**（2026-12-05 補充）：domain error 的狀態碼由 filter 決定，所以文件也從 filter 推導，不必在每個 handler 重複 `#[api_response(404)]`。路由表依比對順序列出每條路由的 filter（`RouteInfo::filters`），實作 `ApiErrors` 的 filter 由 `#[derive(Injectable)]` 的 `describe` 以同樣的 autoref specialization 記錄回應。路由自己的 `#[api_response]` 優先；多個 filter 列出同一個狀態碼時，先被試到的優先。hornero 不知道哪條路由會拋出 filter 的錯誤型別，所以 `ApiErrors::applies(route)` 讓 filter 縮小範圍，和 `ApiSecurity::required` 一樣。
-- **推導只有 macro 提供**：`#[routes]` 記錄的文件型別（`RouteDoc`、`OperationDoc`）在 `hornero_openapi::__private`，不是公開 API。手寫 `impl Controller` 的路由仍在文件裡（路徑、method、tag，以及從 guard、filter 推導的 security 與錯誤回應），參數、body 與回應的 schema 用 `OpenApiConfig::modify` 補。這是「每個 macro 都只是公開 API 的語法糖」唯一的例外。
+- **推導只有 macro 提供**：`#[routes]` 記錄的文件型別（`RouteDoc`、`OperationDoc`）在 `hornero_openapi::__private`，不是公開 API。手寫 `impl Controller` 的路由仍在文件裡（路徑、method、tag，路徑上的參數以字串記錄，以及從 guard、filter 推導的 security 與錯誤回應），參數的型別、query 參數、body 與回應的 schema 用 `OpenApiConfig::modify` 補。這是「每個 macro 都只是公開 API 的語法糖」唯一的例外。
 - **feature 關閉時 attribute 仍然被接受**：`#[routes]` 永遠讀取並移除 `#[api_*]`，只有開啟 `openapi` 時才產生程式碼，同一份程式碼在兩種設定下都能編譯。
 - 文件以 `OpenApiModule::for_root` 掛上，相當於 `SwaggerModule.setup`；Swagger UI 用 `utoipa-swagger-ui` 的 vendored 檔案，build 時不需要網路。
 
@@ -48,7 +48,7 @@ hornero 已經知道兩件 utoipa 不知道的事：完整的路由表（global 
 ## 後果
 
 - 推導只看語法：型別別名、自訂 extractor 與重新命名的 import 認不出來，需要 `#[api_body]` 或 `#[api_response(body = ..)]`。
-- 手寫路由的參數與 body 不在文件裡，要用 `OpenApiConfig::modify` 補（見上方「推導只有 macro 提供」）。
+- 手寫路由只有路由表上的路徑參數（以字串記錄）；參數的型別、query 參數與 body 不在文件裡，要用 `OpenApiConfig::modify` 補（見上方「推導只有 macro 提供」）。
 - 全域 filter 的 `ApiErrors` 預設會出現在每一條路由上，即使那條路由不會拋出它的錯誤；需要精確時用 `applies`。
 - garde 的驗證規則不會轉成 schema 限制，要再用 utoipa 的 `#[schema(..)]` 寫一次。
 - 泛型 body（`Page<Todo>`）直接展開，不放進 `components.schemas`，因為 utoipa 的 `ToSchema::name` 無法區分泛型的不同實例。

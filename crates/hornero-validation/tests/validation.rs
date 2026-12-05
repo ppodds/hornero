@@ -50,9 +50,35 @@ impl<S: Send + Sync> FromRequestParts<S> for ApiToken {
                     HeaderValue::from_static("no-token"),
                 )
             })?;
+        if value == "revoked" {
+            // A domain error, raised as a handler parameter's extractor would.
+            return Err(TokenRevoked.into());
+        }
         Ok(ApiToken(Token {
             value: value.to_owned(),
         }))
+    }
+}
+
+#[derive(Debug)]
+struct TokenRevoked;
+
+impl std::fmt::Display for TokenRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("token revoked")
+    }
+}
+
+impl std::error::Error for TokenRevoked {}
+
+#[derive(Injectable)]
+struct RevokedTokens;
+
+impl ExceptionFilter for RevokedTokens {
+    type Error = TokenRevoked;
+
+    async fn catch(&self, _: &TokenRevoked, _: &RouteContext) -> HttpError {
+        HttpError::forbidden("the token was revoked")
     }
 }
 
@@ -64,6 +90,7 @@ impl Validated for ApiToken {
 }
 
 #[controller("/users")]
+#[filters(RevokedTokens)]
 struct UserController;
 
 #[routes]
@@ -180,4 +207,15 @@ async fn an_inner_http_error_rejection_is_kept_as_is() {
         .await
         .assert_status(StatusCode::OK);
     assert_eq!(response.text(), "abc");
+
+    // A domain error it raised reaches its filter, as it would as a handler parameter.
+    let response = client
+        .get("/users/me")
+        .header("x-token", "revoked")
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.json::<serde_json::Value>()["detail"],
+        "the token was revoked"
+    );
 }

@@ -92,10 +92,11 @@ impl HttpError {
     /// Raises `err` as `?` does, for errors `?` cannot convert: a [`BoxError`], or anything else
     /// that converts into one. Write `.map_err(HttpError::raise)?`.
     ///
-    /// The exception filter for the type inside the box maps it; without one it stays a 500 whose
-    /// source is the original error. An axum rejection inside the box keeps its status and is an
-    /// answer, as with `?`. Unlike [`from_boxed`](Self::from_boxed), which answers with a 500
-    /// right away, filters see the error.
+    /// The exception filter for the type inside the box maps it, a typed `Box<TodoError>`'s too;
+    /// without one it stays a 500 whose source is the original error. An axum rejection inside
+    /// the box keeps its status and is an answer, as with `?`. Unlike
+    /// [`from_boxed`](Self::from_boxed), which answers with a 500 right away, filters see the
+    /// error.
     ///
     /// An `anyhow::Error` converts too, but anyhow boxes its own wrapper rather than the error
     /// inside, so no filter matches it: downcast it first (`err.downcast::<TodoError>()`) and
@@ -212,9 +213,10 @@ impl HttpError {
     }
 
     /// The underlying cause as an `E`, when it is one: the error `?` converted, or the one passed
-    /// to [`from_boxed`](Self::from_boxed) or [`with_source`](Self::with_source).
+    /// to [`from_boxed`](Self::from_boxed) or [`with_source`](Self::with_source). A `Box<E>` (an
+    /// error a service boxes to keep its `Result` small) is an `E` here, as for exception filters.
     pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
-        self.source.as_deref()?.downcast_ref::<E>()
+        unboxed(self.source.as_deref()?)
     }
 
     /// Whether the underlying cause is an `E`; see [`downcast_ref`](Self::downcast_ref).
@@ -337,6 +339,15 @@ fn unhandled_hint(raised: &str) -> &'static str {
     }
 }
 
+/// `err` as an `E`, or the `E` in a `Box<E>`: `?` and `raise` box a `Box<E>` again rather than
+/// unwrap it, so a filter for `E` would not find it otherwise.
+pub(crate) fn unboxed<'a, E: std::error::Error + 'static>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a E> {
+    err.downcast_ref::<E>()
+        .or_else(|| err.downcast_ref::<Box<E>>().map(|boxed| &**boxed))
+}
+
 /// `err` and each of its causes, separated by `: `.
 fn source_chain(err: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
     let mut chain = err.to_string();
@@ -371,7 +382,7 @@ impl HttpError {
         use axum::extract::rejection::*;
         macro_rules! known {
             ($($ty:ty),* $(,)?) => {
-                $(if let Some(rejection) = err.downcast_ref::<$ty>() {
+                $(if let Some(rejection) = unboxed::<$ty>(err) {
                     return Some(Self::new(rejection.status(), rejection.body_text()));
                 })*
             };
@@ -940,6 +951,21 @@ mod tests {
 
         // `from_boxed` is the answer instead.
         assert!(!HttpError::from_boxed(Box::new(DiskFull)).is_raised());
+    }
+
+    #[test]
+    fn a_typed_box_is_the_error_inside_it() {
+        // `?` and `raise` box a `Box<DiskFull>` again; it still reads as a `DiskFull`.
+        let err = HttpError::from(Box::new(DiskFull));
+        assert!(err.is_raised());
+        assert!(err.is::<DiskFull>());
+        assert!(HttpError::raise(Box::new(DiskFull)).is::<DiskFull>());
+
+        // So does an axum rejection in a typed box: it keeps its status.
+        let rejection = Box::new(axum::extract::rejection::MissingJsonContentType::default());
+        let err = HttpError::raise(rejection);
+        assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!err.is_raised());
     }
 
     #[test]

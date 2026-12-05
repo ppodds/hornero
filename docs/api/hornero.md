@@ -230,7 +230,7 @@ fn mounts(m: &mut ModuleDef) {
 }
 ```
 
-所有選項都可省略，順序不限；沒有任何選項時寫 `#[module]`。
+所有選項都可省略，順序不限，每個最多出現一次（重複是編譯錯誤）；沒有任何選項時寫 `#[module]`。
 
 | 選項 | 內容 | 對應的 `ModuleDef` 呼叫 |
 |---|---|---|
@@ -238,8 +238,8 @@ fn mounts(m: &mut ModuleDef) {
 | `providers = [..]` | 見下表 | |
 | `controllers = [..]` | controller 型別 | `m.controller::<T>()` |
 | `exports = [..]` | provider 型別、`Qualified<T, Q>`（帶 qualifier 的 provider），或 `module(Type)` 轉出 import 的模組 | `m.export::<T>()` / `m.export_qualified::<T, Q>()` / `m.export_module::<T>()` |
-| `middlewares = [..]` | DI middleware 型別，先列的在外層 | `m.middleware::<T>()` |
-| `layers = [..]` | tower layer（運算式），只包住本模組的路由與 mount；先列的在外層 | `m.layer(expr)` |
+| `middlewares = [..]` | DI middleware 型別，只包住本模組的路由與 mount；先列的在外層。掛在 `/` 的 router 的 fallback 不經過它，見 [`ModuleDef::middleware`](hornero-core.md#moduledef) | `m.middleware::<T>()` |
+| `layers = [..]` | tower layer（運算式），範圍與 `middlewares` 相同（掛在 `/` 的 router 的 fallback 只受全域 layer 包住）；先列的在外層 | `m.layer(expr)` |
 | `extend = path` | 一個 `fn(&mut ModuleDef)`，在其他選項之後呼叫，給選項沒有涵蓋的 builder 呼叫用（`mount`、`mount_router`、`provide_arc`、條件式註冊…）；簽名不符時編譯錯誤指向這個選項 | `path(m)` |
 | `global` | 讓 exports 對所有模組可見 | `m.global()` |
 

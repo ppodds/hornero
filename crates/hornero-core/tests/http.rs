@@ -943,6 +943,17 @@ async fn raised_boxed_errors_reach_the_filter_for_the_type_inside_the_box() {
     let problem: serde_json::Value = serde_json::from_str(&res.body).unwrap();
     assert_eq!(problem["detail"], "todo 7 not found");
 
+    // So does a `Box<TodoError>`, with `?` and with `raise`.
+    for path in [
+        "/domain/typed-box-todos/7",
+        "/domain/raised-typed-box-todos/7",
+    ] {
+        let res = get(&router, path).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{path}");
+        let problem: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(problem["detail"], "todo 7 not found", "{path}");
+    }
+
     // Caught by nobody: the default 500, without the source's details.
     let res = get(&router, "/domain/boxed-billing").await;
     assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
