@@ -48,7 +48,7 @@ use crate::web::routes::Routes;
 /// async fn main() -> Result<(), hornero::BoxError> {
 ///     Hornero::new(AppModule)
 ///         .layer(TraceLayer::new_for_http())
-///         .listen("0.0.0.0:3000")
+///         .listen("0.0.0.0:8000")
 ///         .await
 /// }
 ///

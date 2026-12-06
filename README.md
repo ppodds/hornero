@@ -36,7 +36,7 @@ struct AppModule;
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    Hornero::new(AppModule).listen("0.0.0.0:3000").await
+    Hornero::new(AppModule).listen("0.0.0.0:8000").await
 }
 
 #[test]
@@ -88,7 +88,7 @@ Rust code in the docs is checked (`cargo test -p hornero-docs`): it is either a 
 ```sh
 # Run from examples/todo: config.toml and the sqlite file todo.db are relative to the working directory
 cd examples/todo && cargo run
-curl -X POST localhost:3000/todos -H 'authorization: Bearer user-token' \
+curl -X POST localhost:8000/todos -H 'authorization: Bearer user-token' \
      -H 'content-type: application/json' -d '{"title":"try hornero"}'
 ```
 

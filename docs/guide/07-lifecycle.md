@@ -136,7 +136,7 @@ use hornero::prelude::*;
 # async fn main() -> Result<(), BoxError> {
 Hornero::new(AppModule)
     .shutdown_timeout(Duration::from_secs(30))
-    .listen("0.0.0.0:8080")
+    .listen("0.0.0.0:8000")
     .await?;
 # Ok(())
 # }
@@ -154,7 +154,7 @@ struct ServerConfig {
     address: String,
 }
 
-#[module(providers = [value(ServerConfig { address: "0.0.0.0:8080".into() })])]
+#[module(providers = [value(ServerConfig { address: "0.0.0.0:8000".into() })])]
 struct AppModule;
 
 #[tokio::main]
@@ -177,7 +177,7 @@ struct AppModule;
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let app = Hornero::new(AppModule).build().await?;
-    let listener = match TcpListener::bind("0.0.0.0:8080").await {
+    let listener = match TcpListener::bind("0.0.0.0:8000").await {
         Ok(listener) => listener,
         Err(err) => {
             // 先執行關閉 hook；它的失敗不蓋過綁定錯誤

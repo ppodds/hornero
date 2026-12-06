@@ -84,7 +84,7 @@ assert_eq!(app.client().get("/docs/").await.status(), StatusCode::OK);
 # }
 ```
 
-啟動後打開 `http://localhost:3000/docs` 就是 Swagger UI，`/docs/openapi.json` 是文件本身。兩者都在 `Hornero::global_prefix` 之下：前綴是 `/api` 時，網址是 `/api/docs`。
+啟動後打開 `http://localhost:8000/docs` 就是 Swagger UI，`/docs/openapi.json` 是文件本身。兩者都在 `Hornero::global_prefix` 之下：前綴是 `/api` 時，網址是 `/api/docs`。
 
 文件在啟動時由[路由表](../api/hornero-core.md#routesrouteinfo-與-enhancerinfo)產生一次，所以每個模組的 controller 路由都會出現，路徑也包含 global prefix 與 controller prefix。`mount_router` 與 `mount` 掛上的 axum router 不在文件裡，hornero 不知道它們的路由。
 

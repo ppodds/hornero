@@ -42,7 +42,7 @@ struct UserRepo {
             Source::new()
                 .toml_str(r#"
                     [server]
-                    address = "127.0.0.1:3000"
+                    address = "127.0.0.1:8000"
 
                     [database]
                     url = "sqlite::memory:"
@@ -63,7 +63,7 @@ let app = Hornero::new(AppModule).build().await.unwrap();
 let database = app.get::<DatabaseConfig>().unwrap();
 assert_eq!(database.url, "sqlite::memory:");
 assert_eq!(database.max_connections, 10);
-assert_eq!(app.get::<ServerConfig>().unwrap().address, "127.0.0.1:3000");
+assert_eq!(app.get::<ServerConfig>().unwrap().address, "127.0.0.1:8000");
 # }
 ```
 
