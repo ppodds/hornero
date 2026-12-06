@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens. The two series colors (income blue, expense orange) were validated as a
+ * categorical pair for color-vision deficiency; the orange is under 3:1 on white, so every chart
+ * that uses it also has a legend, direct labels and a table view. Text never wears a series
+ * color: amounts use the ink tokens below.
+ */
+@theme {
+  --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang TC", "Noto Sans TC",
+    "Microsoft JhengHei", sans-serif;
+
+  --color-income: #257de0;
+  --color-expense: #f47230;
+  /* Text-safe inks of the same families (contrast >= 4.5:1 on white). */
+  --color-income-ink: #1757ac;
+  --color-good-ink: #006c10;
+  --color-bad-ink: #b42828;
+
+  /* Chart chrome. */
+  --color-grid: #e7e7e7;
+  --color-axis: #c2c2c2;
+  --color-ink: #191919;
+  --color-ink-muted: #666666;
+  --color-page: #f6f7f9;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+    background-color: var(--color-page);
+    color: var(--color-ink);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Native date pickers and number spinners inherit the font. */
+  input,
+  select,
+  textarea,
+  button {
+    font: inherit;
+  }
+}
+
+/* Reusable component classes, as utilities so they can `@apply` one another. */
+@utility card {
+  @apply rounded-2xl bg-white shadow-[0_1px_2px_rgba(16,24,40,0.06)] ring-1 ring-black/5;
+}
+
+@utility btn {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium
+    transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600
+    disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+@utility btn-primary {
+  @apply btn bg-slate-900 text-white hover:bg-slate-700;
+}
+
+@utility btn-secondary {
+  @apply btn bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50;
+}
+
+@utility btn-danger {
+  @apply btn bg-red-600 text-white hover:bg-red-500;
+}
+
+@utility btn-ghost {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-sm font-medium
+    text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2
+    focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:opacity-50;
+}
+
+/* A square icon-only button. */
+@utility btn-icon {
+  @apply inline-flex items-center justify-center rounded-lg p-1.5 text-slate-500 transition
+    hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2
+    focus-visible:outline-blue-600 disabled:opacity-50;
+}
+
+@utility btn-icon-danger {
+  @apply inline-flex items-center justify-center rounded-lg p-1.5 text-slate-500 transition
+    hover:bg-red-50 hover:text-red-600 focus-visible:outline-2 focus-visible:outline-offset-2
+    focus-visible:outline-blue-600 disabled:opacity-50;
+}
+
+@utility field-label {
+  @apply mb-1.5 block text-sm font-medium text-slate-700;
+}
+
+@utility input {
+  @apply block w-full rounded-lg border-0 bg-white px-3 py-2 text-sm text-slate-900 ring-1 ring-slate-200
+    placeholder:text-slate-400 focus:ring-2 focus:ring-blue-600 focus:outline-none
+    aria-invalid:ring-red-500;
+}
+
+@utility field-error {
+  @apply mt-1 text-xs text-bad-ink;
+}

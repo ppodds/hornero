@@ -1,0 +1,131 @@
+{
+  "$comment": "Reference vectors for splitting an amount, shared by the Rust tests (apps/backend/src/transaction/split.rs) and the front end's (apps/frontend/test/unit/split.test.ts). `shares` is [user_id, cents], by user id; `errors` lists the failing paths, relative to the split ('' is the split itself).",
+  "valid": [
+    {
+      "name": "equal: the leftover cent goes to the lowest user id, whatever the order",
+      "amount": 1000,
+      "method": "equal",
+      "participants": [{ "user_id": 3 }, { "user_id": 1 }, { "user_id": 2 }],
+      "shares": [[1, 334], [2, 333], [3, 333]]
+    },
+    {
+      "name": "equal: one cent among three leaves two of them at zero",
+      "amount": 1,
+      "method": "equal",
+      "participants": [{ "user_id": 1 }, { "user_id": 2 }, { "user_id": 3 }],
+      "shares": [[1, 1], [2, 0], [3, 0]]
+    },
+    {
+      "name": "equal: one participant takes it all",
+      "amount": 12050,
+      "method": "equal",
+      "participants": [{ "user_id": 7 }],
+      "shares": [[7, 12050]]
+    },
+    {
+      "name": "shares: one to two",
+      "amount": 1000,
+      "method": "shares",
+      "participants": [{ "user_id": 1, "value": 1 }, { "user_id": 2, "value": 2 }],
+      "shares": [[1, 333], [2, 667]]
+    },
+    {
+      "name": "shares: the cent goes to the largest remainder, not the largest weight",
+      "amount": 10,
+      "method": "shares",
+      "participants": [
+        { "user_id": 1, "value": 3 },
+        { "user_id": 2, "value": 3 },
+        { "user_id": 3, "value": 1 }
+      ],
+      "shares": [[1, 4], [2, 4], [3, 2]]
+    },
+    {
+      "name": "shares: equal remainders go to the lower user ids",
+      "amount": 100,
+      "method": "shares",
+      "participants": [
+        { "user_id": 9, "value": 1 },
+        { "user_id": 4, "value": 1 },
+        { "user_id": 6, "value": 1 }
+      ],
+      "shares": [[4, 34], [6, 33], [9, 33]]
+    },
+    {
+      "name": "shares: the largest amount with the largest weights",
+      "amount": 100000000000,
+      "method": "shares",
+      "participants": [{ "user_id": 1, "value": 1000 }, { "user_id": 2, "value": 999 }],
+      "shares": [[1, 50025012506], [2, 49974987494]]
+    },
+    {
+      "name": "exact: the amounts as given",
+      "amount": 1200,
+      "method": "exact",
+      "participants": [{ "user_id": 2, "value": 500 }, { "user_id": 1, "value": 700 }],
+      "shares": [[1, 700], [2, 500]]
+    },
+    {
+      "name": "exact: a participant may owe nothing",
+      "amount": 1200,
+      "method": "exact",
+      "participants": [{ "user_id": 1, "value": 1200 }, { "user_id": 2, "value": 0 }],
+      "shares": [[1, 1200], [2, 0]]
+    }
+  ],
+  "invalid": [
+    {
+      "name": "exact: the amounts must add up to the total",
+      "amount": 1201,
+      "method": "exact",
+      "participants": [{ "user_id": 1, "value": 700 }, { "user_id": 2, "value": 500 }],
+      "errors": [""]
+    },
+    {
+      "name": "exact: every participant needs an amount",
+      "amount": 1200,
+      "method": "exact",
+      "participants": [{ "user_id": 1, "value": 1200 }, { "user_id": 2 }],
+      "errors": ["participants[1].value"]
+    },
+    {
+      "name": "exact: no amount may exceed the total",
+      "amount": 1200,
+      "method": "exact",
+      "participants": [{ "user_id": 1, "value": 1300 }, { "user_id": 2, "value": 0 }],
+      "errors": ["", "participants[0].value"]
+    },
+    {
+      "name": "equal: values are not accepted",
+      "amount": 1000,
+      "method": "equal",
+      "participants": [{ "user_id": 1, "value": 1 }, { "user_id": 2 }],
+      "errors": ["participants[0].value"]
+    },
+    {
+      "name": "shares: weights run from 1 to 1000",
+      "amount": 1000,
+      "method": "shares",
+      "participants": [
+        { "user_id": 1, "value": 0 },
+        { "user_id": 2, "value": 1001 },
+        { "user_id": 3 }
+      ],
+      "errors": ["participants[0].value", "participants[1].value", "participants[2].value"]
+    },
+    {
+      "name": "a participant appears once",
+      "amount": 1000,
+      "method": "equal",
+      "participants": [{ "user_id": 1 }, { "user_id": 2 }, { "user_id": 1 }],
+      "errors": ["participants[2].user_id"]
+    },
+    {
+      "name": "a split has participants",
+      "amount": 1000,
+      "method": "equal",
+      "participants": [],
+      "errors": ["participants"]
+    }
+  ]
+}

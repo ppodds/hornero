@@ -12,7 +12,7 @@ hornero 是建立在 tokio 與 axum 0.8 之上、NestJS 風格的 Rust Web frame
 | 從 NestJS 轉過來 | [從 NestJS 過來](guide/15-from-nestjs.md) |
 | 解決常見需求（CORS、背景工作、多資料庫…） | [常見做法](guide/14-recipes.md) |
 | 了解設計取捨 | [設計說明](design.md) 與 [ADR](adr/0001-runtime-di.md) |
-| 看一個完整的應用 | [`examples/todo`](../examples/todo/src/lib.rs) |
+| 看一個完整的應用 | [`examples/todo`](../examples/todo/src/lib.rs)；前後端都有的多人記帳 app（登入、群組、分帳、結算）：[`examples/ledger`](../examples/ledger/README.md) |
 
 ## 指南目錄
 

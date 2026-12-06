@@ -92,6 +92,8 @@ curl -X POST localhost:8000/todos -H 'authorization: Bearer user-token' \
      -H 'content-type: application/json' -d '{"title":"try hornero"}'
 ```
 
+`examples/ledger` is a shared expense tracker: people log in, keep ledgers in groups they invite each other to, split every expense among the members, and settle up with the fewest transfers. It has a RESTful API with a complete OpenAPI document, and a Nuxt 4 + Tailwind CSS front end whose API types are generated from that document. See [its README](examples/ledger/README.md) to run it.
+
 ## Development
 
 Common tasks are defined in the [justfile](justfile) (run `just` to list them):
