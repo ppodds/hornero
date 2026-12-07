@@ -55,11 +55,10 @@ impl ExceptionFilter for TodoErrorFilter {
 /// The 404 in the OpenAPI document, on the routes that look a todo up by id: written once here
 /// instead of on each handler. `#[derive(Injectable)]` records it for the routes the filter is on.
 impl ApiErrors for TodoErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        if !route.path().ends_with("/{id}") {
+            return Vec::new();
+        }
         vec![(404, "No todo has this id")]
-    }
-
-    fn applies(route: &RouteInfo) -> bool {
-        route.path().ends_with("/{id}")
     }
 }

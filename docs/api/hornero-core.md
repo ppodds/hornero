@@ -597,10 +597,16 @@ pub struct CallHandler { /* ... */ }
 
 impl CallHandler {
     pub fn handle(self, req: Request) -> impl Future<Output = Result<Response, HttpError>> + Send;
+    pub fn from_fn<F, Fut>(inner: F) -> Self
+    where
+        F: FnOnce(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Response, HttpError>> + Send + 'static;
 }
 ```
 
 包住 handler。`next.handle(req).await` 執行內層的 interceptor、extractor 與 handler（Nest 的 `CallHandler`），回傳 `Result`：`Err` 是錯誤本身，已經過 exception filter 轉換，原始錯誤仍是 source。`?` 把錯誤原樣往外傳，`map_err` 換掉它；不呼叫 `next` 就能直接回應或拒絕。在 guard 之後執行；全域包住 controller，controller 包住 handler。
+
+`CallHandler::from_fn(inner)` 讓 interceptor 不靠應用就能寫單元測試：`handle(req)` 改為呼叫 `inner`，由它回傳 handler 會給的結果。hornero 執行 interceptor 時自己建立 `CallHandler`，應用程式碼不需要用到它。
 
 錯誤到 [renderer](#errorrenderer) 才變成回應，所以只修改 `Ok` 回應的 interceptor 不會影響錯誤回應；要讓錯誤也帶上 header，用 `err.with_header(..)`。
 
@@ -798,10 +804,14 @@ pub trait Middleware: Send + Sync + 'static {
 pub struct RouteContext { /* ... */ }
 ```
 
-正在處理的路由的靜態資訊，guard、interceptor 與 filter 都看得到。
+正在處理的路由的靜態資訊，guard、interceptor 與 filter 都看得到。hornero 從路由表建立它；單元測試直接呼叫 guard、interceptor 或 filter 時，用 `new` 與 `with_*` 自己建立（見[測試指南](../guide/09-testing.md#不透過容器的單元測試)）。
 
 | 方法 | 說明 |
 |---|---|
+| `fn new(method: Method, path: impl Into<String>) -> Self` | 給單元測試用的路由：controller 與 handler 名稱是空字串，沒有 metadata |
+| `fn with_controller(self, controller: impl Into<String>) -> Self` | 設定 controller 名稱 |
+| `fn with_handler(self, handler: &'static str) -> Self` | 設定 handler 名稱 |
+| `fn with_meta<T: Send + Sync + 'static>(self, value: T) -> Self` | 加上 metadata，相當於 `#[meta(..)]`；同型別的值會取代前一個 |
 | `fn controller(&self) -> &str` | controller 名稱（不含路徑的型別名稱） |
 | `fn handler(&self) -> &'static str` | handler 名稱 |
 | `fn method(&self) -> &Method` | HTTP method |
@@ -920,7 +930,7 @@ pub struct HttpError { /* ... */ }
 |---|---|
 | `fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self` | 任意狀態碼 |
 | `fn bad_request(message) -> Self` | 400 |
-| `fn unauthorized(message) -> Self` | 401；預設帶有 `WWW-Authenticate: Bearer`（可用 `with_header` 取代） |
+| `fn unauthorized(message) -> Self` | 401；預設帶有 `WWW-Authenticate: Bearer`（可用 `with_header` 取代）。沒有 challenge 可給的驗證方式（例如 session cookie）用 `new(StatusCode::UNAUTHORIZED, ..)`，它不加 header |
 | `fn forbidden(message) -> Self` | 403 |
 | `fn not_found(message) -> Self` | 404 |
 | `fn conflict(message) -> Self` | 409 |

@@ -130,6 +130,8 @@ pub fn warnings(routes: &Routes, config: &OpenApiConfig) -> Vec<String>;
 會產生 warning 的情況：
 
 - body 或回應的型別沒有實作 `ToSchema`：記成任何值。
+- 回傳型別認不出來（型別別名、`Response`、`impl IntoResponse`），使得成功回應（204 除外）沒有 body：在簽名寫出 `Json<T>`，或用 `#[api_response(status, body = T)]` 說明。
+- `Multipart` 的 body：簽名說不出欄位，用 `#[api_body]` 描述。
 - `Path<T>` 或 `Query<T>` 的 `T` 既沒有 `IntoParams` 也沒有 `ToSchema`：不記錄它的參數（路徑參數仍以字串記錄）。
 - handler 取出的路徑參數數量與路徑不符。
 - 兩個不同的 schema 使用同一個名稱：保留第一個，另一個用 utoipa 的 `#[schema(as = ...)]` 改名。
@@ -262,8 +264,7 @@ assert_eq!(doc["components"]["securitySchemes"]["api_key"]["in"], "header");
 
 ```rust,ignore
 pub trait ApiErrors {
-    fn responses() -> Vec<(u16, &'static str)>;
-    fn applies(_route: &RouteInfo) -> bool { true }
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)>;
 }
 ```
 
@@ -271,8 +272,7 @@ pub trait ApiErrors {
 
 | 方法 | 說明 |
 |---|---|
-| `responses()` | 狀態碼與說明 |
-| `applies(route)` | 這條路由是否列出這些回應，預設都列出。hornero 不知道哪條路由會拋出 filter 的錯誤型別，全域 filter 尤其需要它縮小範圍 |
+| `responses(route)` | 這條路由要列出的狀態碼與說明。hornero 不知道哪條路由會拋出 filter 的錯誤型別，所以每條會試到這個 filter 的路由都會呼叫它；依路由的路徑或 metadata 決定，路由不會拋出這個錯誤時回傳空的清單 |
 
 | 規則 | 說明 |
 |---|---|

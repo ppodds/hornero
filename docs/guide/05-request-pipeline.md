@@ -189,6 +189,90 @@ hornero 解析 guard 實例的規則和一般依賴相同：如果 controller �
 
 實務上，常見做法是讓 `AuthModule` 提供並 export guard，功能模組 import `AuthModule` 就能使用，不必知道 `TokenStore` 這類細節。`examples/todo/src/auth` 就是這樣寫的。要讓所有路由都需要登入時，在 `AuthModule` 的 `providers` 加上 `AppGuard<AuthGuard>`，功能模組連 import 都不用。
 
+### 讀取路徑參數
+
+guard 在路由比對之後執行，所以可以用 `Path::<T>::from_request_parts(ctx.parts, &())` 讀路徑參數。參數不合格時，和 handler 一樣回 400。`examples/ledger` 的 `GroupGuard` 就是這樣檢查呼叫者是不是路徑上那個群組的成員。
+
+guard 讀過的參數，handler 仍然要 extract：
+
+- **依位置取參數**（純量或 tuple）時，必須取到路徑上的全部參數，否則 axum 在執行時拒絕這個 request，文件也會產生 warning。用不到的參數名稱以 `_` 開頭即可。
+- **具名的 struct** 依名字對應，可以只取需要的欄位。它要 `#[derive(Deserialize, IntoParams)]` 並加上 `#[into_params(parameter_in = Path)]`。缺點是 handler 沒取的參數，在文件裡只能記成字串。
+
+```rust
+use hornero::axum::extract::FromRequestParts;
+use hornero::openapi::{IntoParams, OpenApiConfig, document, warnings};
+use hornero::prelude::*;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct BoardPath {
+    board_id: u32,
+}
+
+/// 只讓人進入 board 1。
+#[derive(Injectable)]
+struct BoardGuard;
+
+impl Guard for BoardGuard {
+    async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
+        let Path(BoardPath { board_id }) =
+            Path::<BoardPath>::from_request_parts(ctx.parts, &()).await?;
+        if board_id != 1 {
+            return Err(HttpError::not_found(format!("board {board_id} not found")));
+        }
+        Ok(())
+    }
+}
+
+/// 只取 `id`：依名字對應。
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
+struct CardPath {
+    id: u32,
+}
+
+#[controller("/boards/{board_id}/cards")]
+#[guards(BoardGuard)]
+struct CardController;
+
+#[routes]
+impl CardController {
+    // 依位置：board_id 也要取，只是用不到
+    #[get("/{id}")]
+    async fn find(&self, Path((_board_id, id)): Path<(u32, u32)>) -> String {
+        format!("card {id}")
+    }
+
+    #[delete("/{id}")]
+    async fn remove(&self, Path(CardPath { id }): Path<CardPath>) -> String {
+        format!("removed card {id}")
+    }
+}
+
+#[module(controllers = [CardController], providers = [BoardGuard])]
+struct BoardModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let app = hornero_testing::TestApp::new(BoardModule).build().await.unwrap();
+let client = app.client();
+assert_eq!(client.get("/boards/1/cards/7").await.text(), "card 7");
+assert_eq!(client.delete("/boards/1/cards/7").await.text(), "removed card 7");
+assert_eq!(client.get("/boards/2/cards/7").await.status(), StatusCode::NOT_FOUND);
+assert_eq!(client.get("/boards/x/cards/7").await.status(), StatusCode::BAD_REQUEST);
+
+let routes = Hornero::new(BoardModule).routes().unwrap();
+let config = OpenApiConfig::new("Boards", "1.0");
+assert!(warnings(&routes, &config).is_empty());
+let doc = serde_json::to_value(document(&routes, &config)).unwrap();
+let card = &doc["paths"]["/boards/{board_id}/cards/{id}"];
+assert_eq!(card["get"]["parameters"][0]["schema"]["type"], "integer");
+// `remove` 沒有取 board_id，所以文件只能把它記成字串
+assert_eq!(card["delete"]["parameters"][0]["schema"]["type"], "string");
+assert_eq!(card["delete"]["parameters"][1]["schema"]["type"], "integer");
+# }
+```
+
 ### 全域 guard 與公開路由
 
 把驗證設成全域，再用 metadata 標出公開的路由。這裡用 `Hornero::guard` 註冊；在 `AppModule` 的 `providers` 寫 `AppGuard<ApiKeyGuard>` 效果相同：
@@ -571,6 +655,74 @@ let _hornero = Hornero::new(AppModule)
 - 同一層級裡，DI middleware 在 tower layer 外面。
 - `axum::middleware::from_fn` 產生的 layer 也可以直接傳給 `layer`。
 
+### 需要依賴的 tower layer
+
+`Hornero::layer` 在應用建立之前就要拿到 layer。layer 需要 provider 時（設定值、資料庫連線池），改用 DI middleware：在建構函式裡建立 layer，在 `handle` 裡把它包在 `next` 外面。axum 的 `Next` 本身就是 tower service，所以任何 tower layer 都能這樣使用：
+
+```rust
+use std::time::Duration;
+
+use hornero::axum::extract::Request;
+use hornero::axum::middleware::Next;
+use hornero::axum::response::Response;
+use hornero::prelude::*;
+use tower::{Layer, ServiceExt};
+use tower_http::timeout::TimeoutLayer;
+
+/// 從設定讀到的值，例如 hornero-config 的一個 section
+struct HttpSettings {
+    timeout: Duration,
+}
+
+struct RequestTimeout {
+    layer: TimeoutLayer,
+}
+
+#[injectable]
+impl RequestTimeout {
+    fn new(settings: Arc<HttpSettings>) -> Self {
+        let layer = TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, settings.timeout);
+        Self { layer }
+    }
+}
+
+impl Middleware for RequestTimeout {
+    async fn handle(&self, req: Request, next: Next) -> Response {
+        let Ok(response) = self.layer.layer(next).oneshot(req).await;
+        response
+    }
+}
+
+#[controller("/report")]
+struct ReportController;
+
+#[routes]
+impl ReportController {
+    #[get("/")]
+    async fn build(&self) -> &'static str {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        "done"
+    }
+}
+
+#[module(
+    controllers = [ReportController],
+    providers = [
+        value(HttpSettings { timeout: Duration::from_millis(20) }),
+        AppMiddleware<RequestTimeout>,
+    ],
+)]
+struct AppModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let app = hornero_testing::TestApp::new(AppModule).build().await.unwrap();
+assert_eq!(app.client().get("/report").await.status(), StatusCode::REQUEST_TIMEOUT);
+# }
+```
+
+`examples/ledger` 的 session 也是這樣掛上的：tower-sessions 的 store 需要 DI 建立的連線池（`apps/backend/src/auth/session.rs`）。
+
 ## 該用哪一個？
 
 | 需求 | 選擇 |
@@ -584,3 +736,4 @@ let _hornero = Hornero::new(AppModule)
 | 統一錯誤格式 | Renderer（`Hornero::error_renderer::<R>()`） |
 | 需要依賴、與路由無關（API key 驗證、租戶解析） | Middleware |
 | 通用 HTTP 處理（trace、CORS、壓縮、timeout） | tower layer |
+| tower layer，但它需要 provider（設定值、session store） | 把 layer 包在 `next` 外面的 [Middleware](#需要依賴的-tower-layer) |

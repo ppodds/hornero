@@ -43,6 +43,52 @@ pub struct RouteContext {
 }
 
 impl RouteContext {
+    /// A route for a unit test of a guard, an interceptor or an exception filter, which hornero
+    /// otherwise calls only with the route being handled. The controller and handler names start
+    /// empty and there is no metadata; the `with_*` methods add them.
+    ///
+    /// ```
+    /// use axum::http::Method;
+    /// use hornero_core::RouteContext;
+    ///
+    /// struct OwnerOnly;
+    ///
+    /// let route = RouteContext::new(Method::DELETE, "/groups/{group_id}")
+    ///     .with_controller("GroupController")
+    ///     .with_handler("remove")
+    ///     .with_meta(OwnerOnly);
+    /// assert_eq!(route.path(), "/groups/{group_id}");
+    /// assert!(route.meta::<OwnerOnly>().is_some());
+    /// ```
+    pub fn new(method: Method, path: impl Into<String>) -> Self {
+        Self {
+            controller: String::new(),
+            handler: "",
+            method,
+            path: path.into(),
+            meta: Metadata::default(),
+        }
+    }
+
+    /// Sets the controller's name, which hornero takes from its short type name.
+    pub fn with_controller(mut self, controller: impl Into<String>) -> Self {
+        self.controller = controller.into();
+        self
+    }
+
+    /// Sets the handler method's name.
+    pub fn with_handler(mut self, handler: &'static str) -> Self {
+        self.handler = handler;
+        self
+    }
+
+    /// Adds route metadata, as `#[meta(..)]` or `RouteDef::meta` would; a value of the same type
+    /// replaces the previous one.
+    pub fn with_meta<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.meta.insert(value);
+        self
+    }
+
     /// Short type name of the controller.
     pub fn controller(&self) -> &str {
         &self.controller

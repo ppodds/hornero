@@ -2,7 +2,9 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, Expr, FnArg, ImplItem, ImplItemFn, ItemImpl, LitStr, Token, Type};
+use syn::{
+    Attribute, Expr, FnArg, ImplItem, ImplItemFn, ItemImpl, LitStr, ReturnType, Token, Type,
+};
 
 use crate::openapi::{self, ROUTE_ATTRIBUTES, RouteApi};
 use crate::util::{ENHANCERS, arc_inner};
@@ -235,6 +237,16 @@ fn register_route(method: &ImplItemFn, spec: RouteSpec) -> syn::Result<TokenStre
     } else {
         quote!(Self::#name(#this, #(#args),*))
     };
+    // The answer becomes a response inside the closure, while `__hornero_this` lives: a return
+    // type may borrow `&self`, as `impl IntoResponse` does in Rust 2024, which captures every
+    // lifetime in scope. Spanned on the return type, which is what lacks `IntoResponse` otherwise.
+    let output_span = match &sig.output {
+        ReturnType::Type(_, ty) => ty.span(),
+        ReturnType::Default => sig.span(),
+    };
+    let call = quote_spanned!(output_span=>
+        ::hornero::axum::response::IntoResponse::into_response(#call)
+    );
 
     let RouteSpec {
         method: http_method,

@@ -12,7 +12,7 @@ hornero 有兩種錯誤：
 | 建構方式 | 狀態碼 |
 |---|---|
 | `HttpError::bad_request(msg)` | 400 |
-| `HttpError::unauthorized(msg)` | 401（預設帶有 `WWW-Authenticate: Bearer`） |
+| `HttpError::unauthorized(msg)` | 401（預設帶有 `WWW-Authenticate: Bearer`；用 session cookie 這類沒有 challenge 可給的驗證方式時，改用 `HttpError::new(StatusCode::UNAUTHORIZED, msg)`，它不加任何 header） |
 | `HttpError::forbidden(msg)` | 403 |
 | `HttpError::not_found(msg)` | 404 |
 | `HttpError::conflict(msg)` | 409 |

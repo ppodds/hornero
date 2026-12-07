@@ -167,6 +167,8 @@ impl Lifecycle for Migrations {
 }
 ```
 
+`examples/ledger/apps/backend/src/migration` 是完整的例子：`Migrator`、第一個 migration、在 `on_module_init` 套用，以及拒絕無法升級的舊資料庫。
+
 ## Repository 與可測試性
 
 把資料存取放在 trait 後面，測試時就能替換成 in-memory 實作，不需要資料庫：
@@ -196,6 +198,7 @@ pub struct TodoModule;
 
 - **替換 repository**：`TestApp::new(AppModule).override_provider::<dyn TodoRepo>(Arc::new(InMemoryRepo::default()))`。被替換掉的 `SeaOrmTodoRepo` 不會被建構；如果應用裡沒有其他東西依賴 `Db`，連線也不會建立。
 - **SQLite 記憶體資料庫**：用 `sqlite::memory:`，並設定 `max_connections(1)`。每條 SQLite 記憶體連線都是一個獨立的資料庫，連線池裡有多條連線時，A 連線建的表在 B 連線上看不到。
+  - 只有一條連線，所以交易開著時，它就被交易占用。這時透過 `self.db.conn()` 查詢會一直等待可用的連線，測試就卡住了；正式環境的連線池有多條連線，所以不會發現。交易內的每個查詢都要傳 `&txn`，需要在交易內查詢的 helper 請接受 `&impl ConnectionTrait`。
 
 正式環境用 Postgres、測試用 SQLite 時，要注意兩者在 SQL 方言與型別上的差異。需要完全一致的行為時，請在測試中連到真正的 Postgres（例如用 testcontainers）。
 

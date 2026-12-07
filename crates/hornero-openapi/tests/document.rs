@@ -2,6 +2,8 @@
 //! guards.
 
 use hornero::axum::extract::Multipart;
+use hornero::axum::http::HeaderName;
+use hornero::axum::http::header::LOCATION;
 use hornero::axum::http::request::Parts;
 use hornero::openapi::{
     ApiErrors, ApiSecurity, IntoParams, OpenApiConfig, SecurityScheme, ToSchema, document, warnings,
@@ -780,9 +782,17 @@ impl ExceptionFilter for OrderErrorFilter {
     }
 }
 
+/// Route metadata: the route claims an order, so it can find it taken.
+struct Claiming;
+
+/// A 404 on every route, and a 409 only where it can happen.
 impl ApiErrors for OrderErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
-        vec![(404, "No order has this id"), (409, "The order was taken")]
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        let mut responses = vec![(404, "No order has this id")];
+        if route.meta::<Claiming>().is_some() {
+            responses.push((409, "The order was taken"));
+        }
+        responses
     }
 }
 
@@ -810,15 +820,14 @@ impl ExceptionFilter for StorageFilter {
 }
 
 impl ApiErrors for StorageFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        if route.path() == "/status" {
+            return Vec::new();
+        }
         vec![
             (503, "Storage is unavailable"),
             (404, "No file has this name"),
         ]
-    }
-
-    fn applies(route: &RouteInfo) -> bool {
-        route.path() != "/status"
     }
 }
 
@@ -834,9 +843,16 @@ impl OrderController {
     }
 
     #[post("/{id}/claim")]
+    #[meta(Claiming)]
     #[api_response(409, description = "Someone else claimed it first")]
     async fn claim(&self, Path(_id): Path<u64>) -> &'static str {
         "claimed"
+    }
+
+    #[post("/{id}/reserve")]
+    #[meta(Claiming)]
+    async fn reserve(&self, Path(_id): Path<u64>) -> &'static str {
+        "reserved"
     }
 }
 
@@ -869,8 +885,13 @@ fn exception_filters_document_the_errors_they_answer_with() {
         find["404"]["content"]["application/problem+json"]["schema"]["$ref"],
         "#/components/schemas/ProblemDetails"
     );
-    assert_eq!(find["409"]["description"], "The order was taken");
     assert_eq!(find["503"]["description"], "Storage is unavailable");
+    // The filter documents its 409 only on the routes that claim an order.
+    assert!(find["409"].is_null(), "{find}");
+    assert_eq!(
+        doc["paths"]["/orders/{id}/reserve"]["post"]["responses"]["409"]["description"],
+        "The order was taken"
+    );
 
     // The handler's own `#[api_response]` wins over a filter's.
     assert_eq!(
@@ -878,7 +899,7 @@ fn exception_filters_document_the_errors_they_answer_with() {
         "Someone else claimed it first"
     );
 
-    // `applies` keeps the global filter off `/status`, which has no filter of its own.
+    // The global filter documents nothing on `/status`, which has no filter of its own.
     let status = &doc["paths"]["/status"]["get"]["responses"];
     assert!(
         status["503"].is_null() && status["404"].is_null(),
@@ -927,6 +948,91 @@ fn types_without_schemas_are_reported_not_rejected() {
     assert_eq!(
         doc["paths"]["/opaque"]["post"]["requestBody"]["content"]["application/json"]["schema"],
         json!({})
+    );
+}
+
+/// Hides `Json<T>` from `#[routes]`, which reads only the syntax of the signature.
+type Created<T> = (StatusCode, [(HeaderName, String); 1], Json<T>);
+
+fn created() -> Created<Todo> {
+    (
+        StatusCode::CREATED,
+        [(LOCATION, "/todos/1".to_owned())],
+        Json(todo()),
+    )
+}
+
+#[controller("/returns")]
+struct ReturnController;
+
+#[routes]
+impl ReturnController {
+    #[post("/alias")]
+    #[api_response(201, description = "The created todo")]
+    async fn alias(&self) -> Result<Created<Todo>, HttpError> {
+        Ok(created())
+    }
+
+    #[get("/opaque")]
+    async fn opaque(&self) -> impl IntoResponse {
+        Json(todo())
+    }
+
+    #[get("/response")]
+    async fn response(&self) -> Response {
+        Json(todo()).into_response()
+    }
+
+    /// The body is described, so nothing is missing.
+    #[post("/described")]
+    #[api_response(201, body = Todo)]
+    async fn described(&self) -> Created<Todo> {
+        created()
+    }
+
+    /// The signature says there is no body.
+    #[post("/headers")]
+    #[api_response(201)]
+    async fn headers(&self) -> (StatusCode, [(HeaderName, String); 1]) {
+        (StatusCode::CREATED, [(LOCATION, "/todos/1".to_owned())])
+    }
+
+    #[get("/status")]
+    async fn status(&self) -> StatusCode {
+        StatusCode::OK
+    }
+
+    /// The only success is a 204, which never has a body.
+    #[delete("/opaque")]
+    #[api_response(204)]
+    async fn remove(&self) -> impl IntoResponse {
+        StatusCode::NO_CONTENT
+    }
+}
+
+#[module(controllers = [ReturnController])]
+struct ReturnModule;
+
+#[test]
+fn success_bodies_hidden_by_the_return_type_are_reported() {
+    let routes = Hornero::new(ReturnModule).routes().unwrap();
+    assert_eq!(
+        warnings(&routes, &config()),
+        [
+            "POST /returns/alias (ReturnController::alias): the return type `Created<Todo>` is not recognized, so the 201 response has no body; spell out `Json<T>` in the signature, or add `#[api_response(201, body = T)]`",
+            "GET /returns/opaque (ReturnController::opaque): the return type `impl IntoResponse` is not recognized, so the 200 response has no body; spell out `Json<T>` in the signature, or add `#[api_response(200, body = T)]`",
+            "GET /returns/response (ReturnController::response): the return type `Response` is not recognized, so the 200 response has no body; spell out `Json<T>` in the signature, or add `#[api_response(200, body = T)]`",
+        ]
+    );
+    let doc = json_of(&document(&routes, &config()));
+    assert_eq!(
+        doc["paths"]["/returns/described"]["post"]["responses"]["201"]["content"]["application/json"]
+            ["schema"],
+        json!({ "$ref": "#/components/schemas/Todo" })
+    );
+    assert_eq!(
+        doc["paths"]["/returns/headers"]["post"]["responses"]["201"],
+        json!({ "description": "Created" })
     );
 }
 

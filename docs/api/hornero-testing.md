@@ -82,10 +82,22 @@ pub struct TestClient { /* ... */ }
 |---|---|
 | `fn with_header(self, name: &str, value: &str) -> Self` | 這個 client 送出的每個 request 都帶上這個 header |
 | `fn with_bearer(self, token: &str) -> Self` | `with_header("authorization", "Bearer {token}")` |
+| `fn with_cookies(self) -> Self` | 像瀏覽器一樣保存回應的 `Set-Cookie`，之後每個 request 都帶上（見下方說明） |
+| `fn cookie(&self, name: &str) -> Option<String>` | `with_cookies` 保存、還沒過期的 cookie `name` 的值，不論它屬於哪個路徑 |
 | `fn request(&self, method: Method, path: &str) -> TestRequest` | 任意 method 的 request |
 | `fn get` / `post` / `put` / `patch` / `delete` / `head` / `options(&self, path: &str) -> TestRequest` | `request` 的簡寫 |
 
 `path` 可以包含 query string，例如 `"/todos?done=true"`。無效的路徑、header 名稱或 header 值會直接 panic，因為那是測試本身寫錯。
+
+`with_cookies` 讓使用 cookie session 的應用登入一次就能一直保持登入。cookie 由 [`cookie_store`](https://docs.rs/cookie_store) 保存，它依照 RFC 6265，行為和瀏覽器相同：
+
+- 每個 request 都視為發往 `http://localhost` 加上 request 的路徑。
+- `Set-Cookie` 會新增 cookie，或取代同名、同路徑的 cookie。已經過期的 cookie（`Max-Age=0`，或 `Expires` 是過去的時間）會被移除。
+- 只送出路徑相符的 cookie。沒有 `Path` 的 cookie 屬於設定它的 URL 所在的目錄，例如 `/auth/login` 設定的屬於 `/auth`。要讓整個應用都收到，請設定 `Path=/`。
+- 會檢查 `Domain`：指定 `localhost` 以外網域的 cookie 不會被保存。
+- 帶 `Secure` 的 cookie 也會送出，因為瀏覽器把 `localhost` 視為安全的來源。
+- 保存的 cookie 依設定的先後送出，接在 request 已有的 `cookie` header（`with_header` 或 `TestRequest::header` 設定的）後面。
+- clone 出來的 client 共用同一份 cookie；`app.client()` 每次都是新的 client，不保存 cookie。
 
 ---
 

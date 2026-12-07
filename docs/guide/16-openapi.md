@@ -106,7 +106,8 @@ assert_eq!(app.client().get("/docs/").await.status(), StatusCode::OK);
 | 回傳 `(StatusCode, Json<T>)`、`(StatusCode, HeaderMap, Json<T>)` | tuple 最後一個元素決定 body；狀態碼要用 `#[api_response]` 說明 |
 | 回傳 `Result<T, E>` | `T` 的推導結果，加上 `default` 回應（problem+json） |
 | 回傳 `String`、`&'static str` / `Html<_>` | `text/plain` / `text/html` 字串 |
-| 回傳 `StatusCode`、`()`、`Response`、`impl IntoResponse` | 沒有 body 的 200 |
+| 回傳 `StatusCode`、`()`、`HeaderMap`、header 陣列、`Redirect`、`NoContent` | 沒有 body 的 200 |
+| 回傳其他型別：型別別名、`Response`、`impl IntoResponse` | 沒有 body，並產生 warning（見下方的限制） |
 | doc comment | 第一段是 `summary`，其餘是 `description` |
 | `#[deprecated]` | `deprecated: true` |
 | controller 名稱 | tag：`TodoController` 是 `Todo` |
@@ -130,7 +131,9 @@ body 與參數的型別這樣對應到 schema：
 
 推導只看語法，所以有兩個限制：
 
-- **型別別名與自訂 extractor 認不出來**。`type Body = Json<Todo>` 或自製的 body extractor，用 `#[api_body]` 說明。反過來，名稱是 `Multipart` 的型別都會當成 axum 的 `Multipart`。
+- **型別別名與自訂 extractor 認不出來**。
+  - 參數：`type Body = Json<Todo>` 或自製的 body extractor，用 `#[api_body]` 說明。反過來，名稱是 `Multipart` 的型別都會當成 axum 的 `Multipart`。
+  - 回傳型別：`type Created<T> = (StatusCode, Json<T>)`、`Response`、`impl IntoResponse` 這類型別看不出 body。成功回應（204 除外）因此沒有 body 時，會產生 warning。解決方法有兩種：在簽名直接寫出 `Json<T>`，或用 `#[api_response(201, body = T)]` 說明。只有 `#[api_response(201)]`、沒有寫 `body` 不夠，因為 2xx 的 body 仍然是從回傳型別推導的。
 - **garde 的規則不會變成 schema 的限制**。`#[garde(length(min = 1))]` 不會出現在文件裡；需要的話，用 utoipa 的 `#[schema(min_length = 1)]` 再寫一次。
 
 ## 補充推導不出來的部分
@@ -329,13 +332,13 @@ impl ExceptionFilter for OrderErrorFilter {
 }
 
 impl ApiErrors for OrderErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
-        vec![(404, "No order has this id")]
-    }
-
-    // 只有用 id 查詢的路由會拋出 Missing
-    fn applies(route: &RouteInfo) -> bool {
-        route.path().ends_with("/{id}")
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        // 只有用 id 查詢的路由會拋出 Missing
+        if route.path().ends_with("/{id}") {
+            vec![(404, "No order has this id")]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -367,12 +370,12 @@ assert!(doc["paths"]["/orders"]["get"]["responses"]["404"].is_null());
 
 - 路由自己的 `#[api_response]`（handler 或 controller 上的）優先：同一個狀態碼以它為準。
 - 一條路由有好幾個 filter 列出同一個狀態碼時，以先被試到的為準（handler、controller、全域，見 [`RouteInfo::filters`](../api/hornero-core.md#routesrouteinfo-與-enhancerinfo)）。
-- hornero 不知道哪條路由會拋出 filter 的錯誤型別，所以預設每條會試到這個 filter 的路由都列出它的回應；全域 filter 尤其如此。用 `applies(route)` 縮小範圍，和 `ApiSecurity::required` 一樣。
+- hornero 不知道哪條路由會拋出 filter 的錯誤型別，所以每條會試到這個 filter 的路由都會呼叫 `responses(route)`，全域 filter 也一樣。依路由的路徑或 metadata 決定要列出哪些狀態碼，例如 404 列在每條路由，403 只列在有 `#[meta(OwnerOnly)]` 的路由；回傳空的清單就是這條路由什麼都不列。
 - 和 `ApiSecurity` 一樣由 `#[derive(Injectable)]` 記錄；手寫 `Injectable` 的 filter 呼叫 `hornero::openapi::describe_errors::<Self>(meta)`。
 
 ## 推導不出來的時候
 
-型別沒有實作 `ToSchema`（或 query 型別沒有實作 `IntoParams` 也沒有 `ToSchema`）不會讓編譯失敗：那個 body 會被記成「任何值」，並在啟動時以 `tracing` 印出警告，說明是哪條路由、哪個型別。在測試裡檢查 `warnings` 是空的，就能確保文件完整：
+型別沒有實作 `ToSchema`（或 query 型別沒有實作 `IntoParams` 也沒有 `ToSchema`）不會讓編譯失敗：那個 body 會被記成「任何值」，並在啟動時以 `tracing` 印出警告，說明是哪條路由、哪個型別。回傳型別認不出來、使得成功回應沒有 body 時也一樣。在測試裡檢查 `warnings` 是空的，就能確保文件完整：
 
 ```rust
 use hornero::openapi::{OpenApiConfig, warnings};

@@ -285,6 +285,102 @@ async fn service_rejects_blank_titles() {
 }
 // ANCHOR_END: unit
 
+// ANCHOR: unit-enhancers
+use hornero::axum::body::Body;
+use hornero::axum::http::{HeaderValue, Method, Request};
+
+#[tokio::test]
+async fn the_guard_wants_a_bearer_token() {
+    // The route hornero would pass, and a request head.
+    let route = RouteContext::new(Method::GET, "/todos").with_controller("TodoController");
+    let (mut parts, ()) = Request::builder()
+        .header("authorization", "Bearer token")
+        .body(())
+        .unwrap()
+        .into_parts();
+
+    let mut ctx = GuardContext {
+        route: &route,
+        parts: &mut parts,
+    };
+    assert!(AuthGuard.can_activate(&mut ctx).await.is_ok());
+
+    ctx.parts.headers.clear();
+    let err = AuthGuard.can_activate(&mut ctx).await.unwrap_err();
+    assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A domain error, and the filter that answers it.
+#[derive(Debug)]
+struct TodoNotFound(u64);
+
+impl std::fmt::Display for TodoNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "todo {} not found", self.0)
+    }
+}
+
+impl std::error::Error for TodoNotFound {}
+
+struct TodoNotFoundFilter;
+
+impl ExceptionFilter for TodoNotFoundFilter {
+    type Error = TodoNotFound;
+
+    async fn catch(&self, err: &TodoNotFound, _route: &RouteContext) -> HttpError {
+        HttpError::not_found(err.to_string())
+    }
+}
+
+#[tokio::test]
+async fn the_filter_answers_404() {
+    let route = RouteContext::new(Method::GET, "/todos/{id}");
+
+    let answer = TodoNotFoundFilter.catch(&TodoNotFound(7), &route).await;
+
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    assert_eq!(answer.message(), "todo 7 not found");
+}
+
+/// Names the handler in every successful response.
+struct HandledBy;
+
+impl Interceptor for HandledBy {
+    async fn intercept(
+        &self,
+        ctx: &RouteContext,
+        req: Request<Body>,
+        next: CallHandler,
+    ) -> Result<Response, HttpError> {
+        let mut response = next.handle(req).await?;
+        let name = HeaderValue::from_static(ctx.handler());
+        response.headers_mut().insert("x-handled-by", name);
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn the_interceptor_names_the_handler() {
+    let route = RouteContext::new(Method::GET, "/todos").with_handler("list");
+    // In place of the rest of the route: what the handler answers.
+    let handler = CallHandler::from_fn(|_req| async { Ok(StatusCode::OK.into_response()) });
+
+    let response = HandledBy
+        .intercept(&route, Request::default(), handler)
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["x-handled-by"], "list");
+
+    // Errors pass through untouched.
+    let failing = CallHandler::from_fn(|_req| async { Err(HttpError::not_found("no todo")) });
+    let err = HandledBy
+        .intercept(&route, Request::default(), failing)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), StatusCode::NOT_FOUND);
+}
+// ANCHOR_END: unit-enhancers
+
 // ANCHOR: from-hornero
 /// What `main` uses: the root module plus global settings.
 fn hornero() -> Hornero {

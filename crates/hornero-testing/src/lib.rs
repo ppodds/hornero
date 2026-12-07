@@ -18,21 +18,23 @@
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use bytes::Bytes;
+use cookie_store::{CookieStore, RawCookie};
 use hornero::{
     App, BootError, ErrorRenderer, ExceptionFilter, Extractor, Guard, Hornero, Interceptor,
     Middleware, Module, ProviderDef, ShutdownError,
 };
-use http::header::{AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
+use url::Url;
 
 /// A bootstrapped application under test.
 pub struct TestApp {
@@ -61,11 +63,13 @@ impl TestApp {
         TestAppBuilder { hornero }
     }
 
-    /// A new client without default headers.
+    /// A new client without default headers, which keeps no cookies until
+    /// [`with_cookies`](TestClient::with_cookies).
     pub fn client(&self) -> TestClient {
         TestClient {
             router: self.app.router(),
             headers: HeaderMap::new(),
+            cookies: None,
         }
     }
 
@@ -190,6 +194,8 @@ impl TestAppBuilder {
 pub struct TestClient {
     router: Router,
     headers: HeaderMap,
+    /// Shared by clones; `None` until `with_cookies`.
+    cookies: Option<Arc<Mutex<CookieStore>>>,
 }
 
 impl TestClient {
@@ -202,6 +208,26 @@ impl TestClient {
     /// Sends `authorization: Bearer {token}` with every request from this client.
     pub fn with_bearer(self, token: &str) -> Self {
         self.with_header(AUTHORIZATION.as_str(), &format!("Bearer {token}"))
+    }
+
+    /// Keeps the cookies responses set, and sends them with later requests, as a browser on
+    /// `http://localhost` would: a test logs in once and stays logged in. The jar is
+    /// [`cookie_store`]'s, which follows RFC 6265: `Path`, `Domain`, expiry and replacing a
+    /// cookie work as in a browser, and `Secure` cookies are sent too, because browsers treat
+    /// `localhost` as secure. Clones of the client share its cookies.
+    pub fn with_cookies(mut self) -> Self {
+        self.cookies.get_or_insert_with(Default::default);
+        self
+    }
+
+    /// The value of the unexpired cookie `name` the client keeps, with
+    /// [`with_cookies`](Self::with_cookies), whatever its path.
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        let jar = self.cookies.as_ref()?;
+        lock(jar)
+            .iter_unexpired()
+            .find(|cookie| cookie.name() == name)
+            .map(|cookie| cookie.value().to_owned())
     }
 
     /// A request with any method. `path` may include a query string.
@@ -218,6 +244,7 @@ impl TestClient {
         TestRequest {
             router: self.router.clone(),
             request,
+            cookies: self.cookies.clone(),
         }
     }
 
@@ -261,6 +288,7 @@ impl TestClient {
 pub struct TestRequest {
     router: Router,
     request: Request<Body>,
+    cookies: Option<Arc<Mutex<CookieStore>>>,
 }
 
 impl TestRequest {
@@ -311,13 +339,43 @@ impl TestRequest {
         self
     }
 
-    /// Sends the request and buffers the response body.
+    /// Sends the request and buffers the response body. A client
+    /// [`with_cookies`](TestClient::with_cookies) adds its cookies to the request, after any
+    /// `cookie` header already set, and keeps the ones the response sets.
     pub async fn send(self) -> TestResponse {
-        let response = self
-            .router
-            .oneshot(self.request)
+        let Self {
+            router,
+            mut request,
+            cookies,
+        } = self;
+        let url = cookie_url(request.uri());
+        if let Some(jar) = &cookies {
+            let jar = lock(jar);
+            let sent: Vec<String> = jar
+                .get_request_values(&url)
+                .map(|(name, value)| RawCookie::new(name, value).to_string())
+                .collect();
+            if !sent.is_empty() {
+                let sent = sent.join("; ");
+                let value = match request.headers().get(COOKIE).and_then(|v| v.to_str().ok()) {
+                    Some(set) => format!("{set}; {sent}"),
+                    None => sent,
+                };
+                request.headers_mut().insert(COOKIE, header_value(&value));
+            }
+        }
+        let response = router
+            .oneshot(request)
             .await
             .unwrap_or_else(|never| match never {});
+        if let Some(jar) = &cookies {
+            let set_cookies = response.headers().get_all(SET_COOKIE).iter();
+            let set_cookies = set_cookies
+                .filter_map(|value| value.to_str().ok())
+                .filter_map(|value| RawCookie::parse(value.to_owned()).ok());
+            // Malformed and refused cookies are left out, as a browser would.
+            lock(jar).store_response_cookies(set_cookies, &url);
+        }
         let status = response.status();
         let headers = response.headers().clone();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -505,4 +563,16 @@ fn header_name(name: &str) -> HeaderName {
 fn header_value(value: &str) -> HeaderValue {
     HeaderValue::try_from(value)
         .unwrap_or_else(|err| panic!("invalid header value `{value}`: {err}"))
+}
+
+/// The URL a [`TestClient::with_cookies`] request counts as, for the cookie rules.
+fn cookie_url(uri: &Uri) -> Url {
+    let path = uri.path_and_query().map_or("/", |path| path.as_str());
+    Url::parse(&format!("http://localhost{path}"))
+        .unwrap_or_else(|err| panic!("invalid request path `{path}`: {err}"))
+}
+
+/// The jar, even after a test panicked while holding it.
+fn lock(jar: &Mutex<CookieStore>) -> MutexGuard<'_, CookieStore> {
+    jar.lock().unwrap_or_else(PoisonError::into_inner)
 }

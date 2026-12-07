@@ -52,7 +52,8 @@ impl HttpError {
     }
 
     /// 401 Unauthorized, carrying `WWW-Authenticate: Bearer`; replace the challenge with
-    /// [`with_header`](Self::with_header).
+    /// [`with_header`](Self::with_header). For a scheme with no challenge to give (a session
+    /// cookie, say), build the 401 with [`new`](Self::new) instead, which adds no header.
     pub fn unauthorized(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, message)
             .with_header(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))
