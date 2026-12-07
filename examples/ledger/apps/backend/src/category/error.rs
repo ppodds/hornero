@@ -87,20 +87,20 @@ impl ExceptionFilter for CategoryErrorFilter {
 /// The 404 of the routes that look a category up by id. It replaces the group guard's 404 on
 /// those routes, so it covers both. The 409s differ per route, so the handlers describe them.
 impl ApiErrors for CategoryErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        if !route.path().ends_with("/{id}") {
+            return Vec::new();
+        }
         vec![(
             404,
             "No such category in the group, or no such group for you",
         )]
     }
-
-    fn applies(route: &RouteInfo) -> bool {
-        route.path().ends_with("/{id}")
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use hornero::axum::http::Method;
     use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
     use super::*;
@@ -131,6 +131,22 @@ mod tests {
 
     async fn failure(db: &DatabaseConnection, sql: &str) -> DbErr {
         db.execute_unprepared(sql).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn errors_map_to_their_statuses() {
+        let route = RouteContext::new(Method::GET, "/");
+        for (err, status) in [
+            (CategoryError::NotFound(1), StatusCode::NOT_FOUND),
+            (
+                CategoryError::Duplicate("Food".into()),
+                StatusCode::CONFLICT,
+            ),
+            (CategoryError::InUse(1), StatusCode::CONFLICT),
+        ] {
+            let answer = CategoryErrorFilter.catch(&err, &route).await;
+            assert_eq!(answer.status(), status, "{err:?}");
+        }
     }
 
     #[tokio::test]

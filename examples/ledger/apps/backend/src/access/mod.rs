@@ -141,17 +141,6 @@ impl Guard for GroupGuard {
     }
 }
 
-impl AccessError {
-    /// The response for the error: what the filter answers with.
-    pub fn http(&self) -> HttpError {
-        match self {
-            AccessError::GroupNotFound(_) => HttpError::not_found(self.to_string()),
-            AccessError::NotOwner => HttpError::forbidden(self.to_string()),
-            AccessError::Storage(_) => HttpError::internal("internal server error"),
-        }
-    }
-}
-
 /// Maps `AccessError` for every route. Registered with `AppFilter`: guards raise it, before any
 /// controller's filters could.
 #[derive(Injectable)]
@@ -161,19 +150,25 @@ impl ExceptionFilter for AccessErrorFilter {
     type Error = AccessError;
 
     async fn catch(&self, err: &AccessError, _: &RouteContext) -> HttpError {
-        err.http()
+        match err {
+            AccessError::GroupNotFound(_) => HttpError::not_found(err.to_string()),
+            AccessError::NotOwner => HttpError::forbidden(err.to_string()),
+            AccessError::Storage(_) => HttpError::internal("internal server error"),
+        }
     }
 }
 
-/// Every route in a group documents its 404. The few owner-only routes document their 403
-/// themselves: a filter documents the same responses everywhere it applies.
+/// Every route in a group documents its 404, and the owner-only ones their 403.
 impl ApiErrors for AccessErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
-        vec![(404, "No such group, or you are not a member of it")]
-    }
-
-    fn applies(route: &RouteInfo) -> bool {
-        route.path().contains("{group_id}")
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        let mut responses = Vec::new();
+        if route.path().contains("{group_id}") {
+            responses.push((404, "No such group, or you are not a member of it"));
+        }
+        if route.meta::<OwnerOnly>().is_some() {
+            responses.push((403, "Only the group's owner may do this"));
+        }
+        responses
     }
 }
 
@@ -185,15 +180,25 @@ pub struct AccessModule;
 
 #[cfg(test)]
 mod tests {
-    use hornero::axum::http::StatusCode;
+    use hornero::axum::http::{Method, StatusCode};
 
     use super::*;
 
-    #[test]
-    fn non_members_are_told_the_group_does_not_exist() {
-        let missing = AccessError::GroupNotFound(7).http();
+    /// What the filter answers `err` with, on any route.
+    async fn answer(err: &AccessError) -> HttpError {
+        AccessErrorFilter
+            .catch(err, &RouteContext::new(Method::GET, "/"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn non_members_are_told_the_group_does_not_exist() {
+        let missing = answer(&AccessError::GroupNotFound(7)).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(missing.message(), "group 7 not found");
-        assert_eq!(AccessError::NotOwner.http().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            answer(&AccessError::NotOwner).await.status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

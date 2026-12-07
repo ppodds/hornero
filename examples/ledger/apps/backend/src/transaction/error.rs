@@ -53,19 +53,6 @@ impl From<DbErr> for TransactionError {
     }
 }
 
-impl TransactionError {
-    /// The response for the error: what the filter answers with.
-    pub fn http(&self) -> HttpError {
-        match self {
-            TransactionError::NotFound(_) => HttpError::not_found(self.to_string()),
-            TransactionError::Invalid(errors) => unprocessable(errors.clone()),
-            TransactionError::NotAllowed => HttpError::forbidden(self.to_string()),
-            TransactionError::FormerMember => HttpError::conflict(self.to_string()),
-            TransactionError::Storage(_) => HttpError::internal("internal server error"),
-        }
-    }
-}
-
 /// Maps `TransactionError` to a status.
 #[derive(Injectable)]
 pub struct TransactionErrorFilter;
@@ -74,39 +61,51 @@ impl ExceptionFilter for TransactionErrorFilter {
     type Error = TransactionError;
 
     async fn catch(&self, err: &TransactionError, _: &RouteContext) -> HttpError {
-        err.http()
+        match err {
+            TransactionError::NotFound(_) => HttpError::not_found(err.to_string()),
+            TransactionError::Invalid(errors) => unprocessable(errors.clone()),
+            TransactionError::NotAllowed => HttpError::forbidden(err.to_string()),
+            TransactionError::FormerMember => HttpError::conflict(err.to_string()),
+            TransactionError::Storage(_) => HttpError::internal("internal server error"),
+        }
     }
 }
 
 /// The 404 of the routes that look a transaction up by id. It replaces the group guard's 404 on
 /// those routes, so it covers both. The handlers describe their 403, 409 and 422.
 impl ApiErrors for TransactionErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        if !route.path().ends_with("/{id}") {
+            return Vec::new();
+        }
         vec![(
             404,
             "No such transaction in the group, or no such group for you",
         )]
     }
-
-    fn applies(route: &RouteInfo) -> bool {
-        route.path().ends_with("/{id}")
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use hornero::axum::http::StatusCode;
+    use hornero::axum::http::{Method, StatusCode};
     use serde_json::json;
 
     use super::*;
 
-    #[test]
-    fn invalid_fields_are_a_422_listing_them() {
+    /// What the filter answers `err` with, on any route.
+    async fn answer(err: &TransactionError) -> HttpError {
+        TransactionErrorFilter
+            .catch(err, &RouteContext::new(Method::GET, "/"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn invalid_fields_are_a_422_listing_them() {
         let err = TransactionError::Invalid(vec![
             FieldError::new("payer_id", "is not a member of this group"),
             FieldError::new("split", "the amounts add up to 1, not 2"),
         ]);
-        let mapped = err.http();
+        let mapped = answer(&err).await;
         assert_eq!(mapped.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             mapped.details(),
@@ -117,14 +116,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn errors_map_to_their_statuses() {
+    #[tokio::test]
+    async fn errors_map_to_their_statuses() {
         for (err, status) in [
             (TransactionError::NotFound(1), StatusCode::NOT_FOUND),
             (TransactionError::NotAllowed, StatusCode::FORBIDDEN),
             (TransactionError::FormerMember, StatusCode::CONFLICT),
         ] {
-            assert_eq!(err.http().status(), status, "{err:?}");
+            assert_eq!(answer(&err).await.status(), status, "{err:?}");
         }
     }
 }

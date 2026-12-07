@@ -422,7 +422,7 @@
             }
           },
           "403": {
-            "description": "Only the owner may delete the group",
+            "description": "Only the group's owner may do this",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -517,7 +517,7 @@
             }
           },
           "403": {
-            "description": "Only the owner may rename the group",
+            "description": "Only the group's owner may do this",
             "content": {
               "application/problem+json": {
                 "schema": {

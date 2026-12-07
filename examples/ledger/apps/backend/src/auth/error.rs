@@ -5,6 +5,7 @@ use hornero::axum::http::StatusCode;
 use hornero::openapi::ApiErrors;
 use hornero::prelude::*;
 use sea_orm::{DbErr, SqlErr};
+use tower_sessions::session;
 
 use super::Public;
 
@@ -18,6 +19,7 @@ pub enum AuthError {
     UsernameTaken(String),
     Hashing(String),
     Storage(DbErr),
+    Session(session::Error),
 }
 
 impl fmt::Display for AuthError {
@@ -28,6 +30,7 @@ impl fmt::Display for AuthError {
             AuthError::UsernameTaken(name) => write!(f, "the username \"{name}\" is taken"),
             AuthError::Hashing(_) => f.write_str("password hashing failed"),
             AuthError::Storage(_) => f.write_str("account storage failed"),
+            AuthError::Session(_) => f.write_str("session storage failed"),
         }
     }
 }
@@ -36,6 +39,7 @@ impl std::error::Error for AuthError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             AuthError::Storage(err) => Some(err),
+            AuthError::Session(err) => Some(err),
             _ => None,
         }
     }
@@ -44,6 +48,12 @@ impl std::error::Error for AuthError {
 impl From<DbErr> for AuthError {
     fn from(err: DbErr) -> Self {
         AuthError::Storage(err)
+    }
+}
+
+impl From<session::Error> for AuthError {
+    fn from(err: session::Error) -> Self {
+        AuthError::Session(err)
     }
 }
 
@@ -59,23 +69,6 @@ impl AuthError {
     }
 }
 
-impl AuthError {
-    /// The response for the error: what the filter answers with.
-    pub fn http(&self) -> HttpError {
-        match self {
-            // Not `HttpError::unauthorized`: it adds `WWW-Authenticate: Bearer`, and this API
-            // authenticates with a cookie.
-            AuthError::Unauthenticated | AuthError::InvalidCredentials => {
-                HttpError::new(StatusCode::UNAUTHORIZED, self.to_string())
-            }
-            AuthError::UsernameTaken(_) => HttpError::conflict(self.to_string()),
-            AuthError::Hashing(_) | AuthError::Storage(_) => {
-                HttpError::internal("internal server error")
-            }
-        }
-    }
-}
-
 /// Maps `AuthError` to a status, for every route: the session guard raises it before any
 /// controller's filters could. Registered with `AppFilter`.
 #[derive(Injectable)]
@@ -85,27 +78,45 @@ impl ExceptionFilter for AuthErrorFilter {
     type Error = AuthError;
 
     async fn catch(&self, err: &AuthError, _: &RouteContext) -> HttpError {
-        err.http()
+        match err {
+            // Not `HttpError::unauthorized`: it adds `WWW-Authenticate: Bearer`, and this API
+            // authenticates with a cookie.
+            AuthError::Unauthenticated | AuthError::InvalidCredentials => {
+                HttpError::new(StatusCode::UNAUTHORIZED, err.to_string())
+            }
+            AuthError::UsernameTaken(_) => HttpError::conflict(err.to_string()),
+            AuthError::Hashing(_) | AuthError::Storage(_) | AuthError::Session(_) => {
+                HttpError::internal("internal server error")
+            }
+        }
     }
 }
 
 /// Every route that needs a session documents its 401.
 impl ApiErrors for AuthErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        if route.meta::<Public>().is_some() {
+            return Vec::new();
+        }
         vec![(401, "Not logged in, or the session has expired")]
-    }
-
-    fn applies(route: &RouteInfo) -> bool {
-        route.meta::<Public>().is_none()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use hornero::axum::http::Method;
+
     use super::*;
 
-    #[test]
-    fn errors_map_to_their_statuses() {
+    /// What the filter answers `err` with, on any route.
+    async fn answer(err: &AuthError) -> HttpError {
+        AuthErrorFilter
+            .catch(err, &RouteContext::new(Method::GET, "/"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn errors_map_to_their_statuses() {
         for (err, status) in [
             (AuthError::Unauthenticated, StatusCode::UNAUTHORIZED),
             (AuthError::InvalidCredentials, StatusCode::UNAUTHORIZED),
@@ -115,14 +126,14 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
         ] {
-            let mapped = err.http();
+            let mapped = answer(&err).await;
             assert_eq!(mapped.status(), status, "{err:?}");
             assert!(
                 mapped.headers().get("www-authenticate").is_none(),
                 "a cookie API asks for no bearer token"
             );
         }
-        let hidden = AuthError::Hashing("bad parameters".into()).http();
+        let hidden = answer(&AuthError::Hashing("bad parameters".into())).await;
         assert_eq!(hidden.message(), "internal server error");
     }
 }

@@ -10,7 +10,6 @@ pub mod category;
 pub mod group;
 pub mod invite;
 pub mod member;
-pub mod session;
 pub mod settlement;
 pub mod share;
 pub mod transaction;

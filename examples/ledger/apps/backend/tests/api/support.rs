@@ -4,9 +4,10 @@
 use std::ops::Deref;
 
 use hornero::axum::http::StatusCode;
-use hornero_testing::{TestApp, TestClient, TestResponse};
+use hornero_testing::{TestApp, TestClient};
 use ledger::app::DatabaseConfig;
 use ledger::auth::dto::User;
+use ledger::auth::session::COOKIE;
 use ledger::auth::{AuthConfig, PasswordConfig};
 use ledger::entity::Kind;
 use ledger::entity::category::Category;
@@ -14,6 +15,7 @@ use ledger::group::dto::{CreatedInvite, Group, GroupSummary};
 use ledger::settlement::dto::Balances;
 use ledger::transaction::dto::Transaction;
 use serde_json::{Value, json};
+use tower_sessions::cookie::Cookie;
 
 pub const PASSWORD: &str = "correct horse battery";
 
@@ -48,8 +50,7 @@ pub async fn start() -> TestApp {
         .unwrap()
 }
 
-/// A logged-in user: their client sends the session cookie with every request.
-/// `TestClient` keeps no cookie jar, so the cookie is a default header.
+/// A logged-in user: their client keeps the session cookie, as a browser would.
 pub struct Session {
     pub client: TestClient,
     pub user: User,
@@ -69,35 +70,29 @@ impl Session {
     }
 }
 
-/// The session token a response's `Set-Cookie` carries.
-pub fn session_token(response: &TestResponse) -> String {
-    let cookie = response.header("set-cookie").expect("a Set-Cookie header");
-    let (pair, _) = cookie.split_once(';').unwrap_or((cookie, ""));
-    pair.strip_prefix("ledger_session=")
-        .expect("the session cookie")
-        .to_owned()
+/// The token of the session `client` holds.
+pub fn session_token(client: &TestClient) -> String {
+    client.cookie(COOKIE).expect("a session cookie")
 }
 
+/// A client that sends `token` whatever the responses say: a stolen or a kept cookie.
 pub fn client_with(app: &TestApp, token: &str) -> TestClient {
     app.client()
-        .with_header("cookie", &format!("ledger_session={token}"))
+        .with_header("cookie", &Cookie::new(COOKIE, token).to_string())
 }
 
 /// Registers `username` (display name: the same, capitalized) and logs them in.
 pub async fn register(app: &TestApp, username: &str) -> Session {
     let mut display = username.to_owned();
     display[..1].make_ascii_uppercase();
-    let response = app
-        .client()
+    let client = app.client().with_cookies();
+    let user = client
         .post("/api/auth/register")
         .json(&json!({ "username": username, "display_name": display, "password": PASSWORD }))
         .await
-        .assert_status(StatusCode::CREATED);
-    let token = session_token(&response);
-    Session {
-        client: client_with(app, &token),
-        user: response.json(),
-    }
+        .assert_status(StatusCode::CREATED)
+        .json();
+    Session { client, user }
 }
 
 pub async fn groups(user: &Session) -> Vec<GroupSummary> {

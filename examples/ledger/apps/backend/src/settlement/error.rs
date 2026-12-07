@@ -52,20 +52,6 @@ impl From<DbErr> for SettlementError {
     }
 }
 
-impl SettlementError {
-    /// The response for the error: what the filter answers with.
-    pub fn http(&self) -> HttpError {
-        match self {
-            SettlementError::NotFound(_) => HttpError::not_found(self.to_string()),
-            SettlementError::NotAllowed => HttpError::forbidden(self.to_string()),
-            SettlementError::Stale
-            | SettlementError::NothingToSettle
-            | SettlementError::FormerMember => HttpError::conflict(self.to_string()),
-            SettlementError::Storage(_) => HttpError::internal("internal server error"),
-        }
-    }
-}
-
 #[derive(Injectable)]
 pub struct SettlementErrorFilter;
 
@@ -73,32 +59,45 @@ impl ExceptionFilter for SettlementErrorFilter {
     type Error = SettlementError;
 
     async fn catch(&self, err: &SettlementError, _: &RouteContext) -> HttpError {
-        err.http()
+        match err {
+            SettlementError::NotFound(_) => HttpError::not_found(err.to_string()),
+            SettlementError::NotAllowed => HttpError::forbidden(err.to_string()),
+            SettlementError::Stale
+            | SettlementError::NothingToSettle
+            | SettlementError::FormerMember => HttpError::conflict(err.to_string()),
+            SettlementError::Storage(_) => HttpError::internal("internal server error"),
+        }
     }
 }
 
 /// The 404 of the routes that look a settlement up by id, covering the group guard's too.
 impl ApiErrors for SettlementErrorFilter {
-    fn responses() -> Vec<(u16, &'static str)> {
+    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
+        if !route.path().ends_with("/{id}") {
+            return Vec::new();
+        }
         vec![(
             404,
             "No such settlement in the group, or no such group for you",
         )]
     }
-
-    fn applies(route: &RouteInfo) -> bool {
-        route.path().ends_with("/{id}")
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use hornero::axum::http::StatusCode;
+    use hornero::axum::http::{Method, StatusCode};
 
     use super::*;
 
-    #[test]
-    fn errors_map_to_their_statuses() {
+    /// What the filter answers `err` with, on any route.
+    async fn answer(err: &SettlementError) -> HttpError {
+        SettlementErrorFilter
+            .catch(err, &RouteContext::new(Method::GET, "/"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn errors_map_to_their_statuses() {
         for (err, status) in [
             (SettlementError::NotFound(1), StatusCode::NOT_FOUND),
             (SettlementError::Stale, StatusCode::CONFLICT),
@@ -106,7 +105,7 @@ mod tests {
             (SettlementError::FormerMember, StatusCode::CONFLICT),
             (SettlementError::NotAllowed, StatusCode::FORBIDDEN),
         ] {
-            assert_eq!(err.http().status(), status, "{err:?}");
+            assert_eq!(answer(&err).await.status(), status, "{err:?}");
         }
     }
 }

@@ -18,6 +18,7 @@ sea-orm = { workspace = true, features = ["sqlx-sqlite", "runtime-tokio-rustls",
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -26,6 +27,9 @@ argon2 = "0.5"
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = "0.4"
+tower-sessions = { version = "0.15", default-features = false, features = ["axum-core"] }
+tower-sessions-sqlx-store = { version = "0.16", features = ["sqlite"] }
+sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite"] }
 
 [dev-dependencies]
 hornero-testing.workspace = true

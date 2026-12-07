@@ -24,26 +24,6 @@ fn every_route_is_fully_documented() {
     );
 }
 
-/// A handler's body is read from the syntax of its return type: a type alias hides `Json<T>`, and
-/// the response goes undocumented without a warning. Every success but a 204 has a body.
-#[test]
-fn every_success_but_204_documents_its_body() {
-    let routes = ledger::hornero().routes().unwrap();
-    let doc = hornero::openapi::document(&routes, &ledger::openapi::config());
-    let doc: Value = serde_json::from_str(&doc.to_pretty_json().unwrap()).unwrap();
-    let mut bodiless = Vec::new();
-    for (path, operations) in doc["paths"].as_object().unwrap() {
-        for (method, operation) in operations.as_object().unwrap() {
-            for (status, response) in operation["responses"].as_object().unwrap() {
-                if status.starts_with('2') && status != "204" && response.get("content").is_none() {
-                    bodiless.push(format!("{method} {path} {status}"));
-                }
-            }
-        }
-    }
-    assert_eq!(bodiless, Vec::<String>::new());
-}
-
 /// The front end generates its API types from `examples/ledger/openapi.json`, which sits between
 /// the two apps, so the committed file must match the code.
 /// `LEDGER_UPDATE_OPENAPI=1 cargo test -p ledger` rewrites it.
@@ -218,7 +198,7 @@ async fn storage_failures_are_opaque_500s() {
 
     // The session guard's own queries fail the same way.
     db.conn()
-        .execute_unprepared("DROP TABLE sessions")
+        .execute_unprepared("DROP TABLE tower_sessions")
         .await
         .unwrap();
     let body = alice

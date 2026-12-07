@@ -73,26 +73,6 @@ impl From<DbErr> for GroupError {
     }
 }
 
-impl GroupError {
-    /// The response for the error: what the filter answers with.
-    pub fn http(&self) -> HttpError {
-        match self {
-            GroupError::NotOwner | GroupError::NotInviteCreator => {
-                HttpError::forbidden(self.to_string())
-            }
-            GroupError::MemberNotFound(_)
-            | GroupError::InviteNotFound(_)
-            | GroupError::InvalidInvite => HttpError::not_found(self.to_string()),
-            GroupError::Unsettled
-            | GroupError::MemberUnsettled
-            | GroupError::OwnerCannotLeave
-            | GroupError::AlreadyMember
-            | GroupError::GroupFull => HttpError::conflict(self.to_string()),
-            GroupError::Storage(_) => HttpError::internal("internal server error"),
-        }
-    }
-}
-
 /// Maps `GroupError` to a status. The routes document their own: each raises a few of these.
 #[derive(Injectable)]
 pub struct GroupErrorFilter;
@@ -101,18 +81,38 @@ impl ExceptionFilter for GroupErrorFilter {
     type Error = GroupError;
 
     async fn catch(&self, err: &GroupError, _: &RouteContext) -> HttpError {
-        err.http()
+        match err {
+            GroupError::NotOwner | GroupError::NotInviteCreator => {
+                HttpError::forbidden(err.to_string())
+            }
+            GroupError::MemberNotFound(_)
+            | GroupError::InviteNotFound(_)
+            | GroupError::InvalidInvite => HttpError::not_found(err.to_string()),
+            GroupError::Unsettled
+            | GroupError::MemberUnsettled
+            | GroupError::OwnerCannotLeave
+            | GroupError::AlreadyMember
+            | GroupError::GroupFull => HttpError::conflict(err.to_string()),
+            GroupError::Storage(_) => HttpError::internal("internal server error"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use hornero::axum::http::StatusCode;
+    use hornero::axum::http::{Method, StatusCode};
 
     use super::*;
 
-    #[test]
-    fn errors_map_to_their_statuses() {
+    /// What the filter answers `err` with, on any route.
+    async fn answer(err: &GroupError) -> HttpError {
+        GroupErrorFilter
+            .catch(err, &RouteContext::new(Method::GET, "/"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn errors_map_to_their_statuses() {
         for (err, status) in [
             (GroupError::Unsettled, StatusCode::CONFLICT),
             (GroupError::MemberUnsettled, StatusCode::CONFLICT),
@@ -125,7 +125,7 @@ mod tests {
             (GroupError::InviteNotFound(3), StatusCode::NOT_FOUND),
             (GroupError::InvalidInvite, StatusCode::NOT_FOUND),
         ] {
-            assert_eq!(err.http().status(), status, "{err:?}");
+            assert_eq!(answer(&err).await.status(), status, "{err:?}");
         }
     }
 }

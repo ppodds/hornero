@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 
-/// A link into a group. Like a session, only the SHA-256 of the code is stored: the code is
-/// shown once, when the invite is made.
+/// A link into a group. Only the SHA-256 of the code is stored: the code is shown once, when
+/// the invite is made.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "group_invites")]
 pub struct Model {

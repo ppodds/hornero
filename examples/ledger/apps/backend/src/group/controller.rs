@@ -62,7 +62,6 @@ impl GroupController {
     #[patch("/{group_id}")]
     #[guards(GroupGuard)]
     #[meta(OwnerOnly)]
-    #[api_response(403, description = "Only the owner may rename the group")]
     async fn update(
         &self,
         Path(_group_id): Path<i32>,
@@ -79,7 +78,6 @@ impl GroupController {
     #[guards(GroupGuard)]
     #[meta(OwnerOnly)]
     #[api_response(204, description = "Deleted")]
-    #[api_response(403, description = "Only the owner may delete the group")]
     #[api_response(409, description = "Some members still owe or are owed money")]
     async fn remove(&self, Path(group_id): Path<i32>) -> Result<StatusCode, HttpError> {
         self.groups.delete(group_id).await?;

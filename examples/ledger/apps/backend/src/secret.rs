@@ -1,4 +1,4 @@
-//! Random tokens for sessions and invites, and the digests stored in their place.
+//! Random invite codes, and the digests stored in their place.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

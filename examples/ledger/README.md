@@ -26,7 +26,7 @@ cd examples/ledger/apps/frontend && pnpm install && pnpm dev
 - Swagger UI：<http://localhost:3000/api/docs/>（經由前端代理），或直接開 <http://127.0.0.1:8000/api/docs/>。文件本身在 `/api/docs/openapi.json`。在 Swagger UI 裡先執行 `POST /api/auth/login`，瀏覽器會存下 session cookie，之後的請求都會帶著它。
 - API 的設定在 `apps/backend/config.toml`，每個值都能用 `LEDGER_` 開頭的環境變數覆寫，例如 `LEDGER_DATABASE__URL=sqlite::memory:`。正式環境走 HTTPS 時要設定 `LEDGER_AUTH__COOKIE_SECURE=true`。
 - API 不在 `127.0.0.1:8000` 時，用 `LEDGER_API_URL` 告訴前端：`LEDGER_API_URL=http://localhost:9000 pnpm dev`。
-- **舊的 `ledger.db`**：單人版建立的資料庫沒有使用者與群組，不能直接沿用。API 啟動時會檢查 SQLite 的 `user_version`，發現是舊版就拒絕啟動，並提示刪除 `ledger.db`。
+- **舊的 `ledger.db`**：schema 由 [sea-orm-migration](https://www.sea-ql.org/SeaORM/docs/migration/setting-up-migration/) 管理，API 啟動時套用還沒套用的 migration。改用 migration 之前建立的資料庫（單人版，以及早期的群組版）無法升級：API 發現資料庫裡有 ledger 的表、卻沒有 migration 紀錄（`seaql_migrations`）時會拒絕啟動，並提示刪除 `ledger.db`。
 
 repo 根目錄也可以用 `just ledger-backend` 與 `just ledger-frontend` 啟動兩者。
 
@@ -71,7 +71,7 @@ repo 根目錄也可以用 `just ledger-backend` 與 `just ledger-frontend` 啟�
 
 API 的慣例（Swagger UI 的首頁也有寫）：
 
-- **登入**用 cookie `ledger_session`（`HttpOnly`、`SameSite=Lax`、`Path=/api`）。資料庫只存 token 的 SHA-256，所以資料庫外洩也拿不到可用的 session。帳號不存在與密碼錯誤的回應完全相同。
+- **登入**用 cookie `ledger_session`（`HttpOnly`、`SameSite=Lax`、`Path=/api`），30 天後到期，不會因為使用而延長。帳號不存在與密碼錯誤的回應完全相同。
 - **404 與 403**：不是群組成員時，群組裡的任何東西都回 404，跟群組不存在時一字不差，所以沒有人能藉此得知哪些群組存在。成員做了沒有權限的事（例如修改別人記的紀錄）才回 403。
 - **金額**是以最小單位（分）表示的正整數：`12050` 是 120.50。收入或支出由 `kind` 決定，而一筆紀錄的 `kind` 來自它的分類。
 - **分帳**（`split`）：`equal` 平均分攤；`exact` 指定每人的金額，加總必須等於總額；`shares` 依整數權重（1 到 1000）分配。省略 `split` 時由全體成員平均分攤，省略 `payer_id` 時付款人是自己。除不盡的分數用**最大餘數法**分配：每人先拿無條件捨去後的金額，剩下的每一分錢依序給餘數最大的人，同樣大時給 user id 小的人。所以每個人的份額加總一定剛好等於總額。修改金額時，平均分攤與依比例會自動重算；指定金額必須連同 `split` 一起送。
@@ -106,13 +106,13 @@ API 的慣例（Swagger UI 的首頁也有寫）：
 | schema 與欄位說明、限制 | DTO 與 entity 上的 `#[derive(ToSchema)]`、`IntoParams`、doc comment 與 `#[schema(...)]` |
 | 422 | `Valid<..>` 參數 |
 | 401 與 `session` 安全性方案 | `SessionGuard` 實作的 `ApiSecurity`，只套用在不是 `Public` 的路由 |
-| 群組路由的 404 | `AccessErrorFilter` 實作的 `ApiErrors`，只套用在路徑含 `{group_id}` 的路由 |
+| 群組路由的 404、owner 限定路由的 403 | `AccessErrorFilter` 實作的 `ApiErrors`：404 列在路徑含 `{group_id}` 的路由，403 列在有 `#[meta(OwnerOnly)]` 的路由 |
 | 各資源的 404 | 各模組 error filter 的 `ApiErrors` |
-| 201、204、403、409 | handler 上的 `#[api_response]` |
+| 201、204、409，以及其他 403 | handler 上的 `#[api_response]` |
 | tag 與 API 說明 | `apps/backend/src/openapi.rs` 的 `OpenApiConfig` |
 | 201 的 `Location` header | `apps/backend/src/openapi.rs` 用 `OpenApiConfig::modify` 補上，這是簽名說不出來的 |
 
-`apps/backend/tests/api/platform.rs` 的 `every_route_is_fully_documented` 確認沒有推導不出來的地方。注意 201 handler 的回傳型別要直接寫出 `(StatusCode, [(HeaderName, String); 1], Json<T>)`：hornero 是從簽名的語法推導 body，用 `type` 別名包起來就看不到 `Json<T>` 了。
+`apps/backend/tests/api/platform.rs` 的 `every_route_is_fully_documented` 確認沒有推導不出來的地方。201 handler 的回傳型別直接寫出 `(StatusCode, [(HeaderName, String); 1], Json<T>)`，因為 hornero 是從簽名的語法推導 body。用 `type` 別名包起來就看不到 `Json<T>`，這條測試會因為 warning 而失敗。
 
 ## 前端型別與文件保持同步
 
@@ -140,9 +140,9 @@ examples/ledger
     │   ├── config.toml
     │   ├── src
     │   │   ├── app.rs          根模組：設定、資料庫、OpenApiModule 與功能模組
-    │   │   ├── schema.rs       啟動時檢查 schema 版本並建表
-    │   │   ├── entity/         SeaORM entity：users、sessions、groups、成員、邀請、分類、收支、份額、結算、轉帳
-    │   │   ├── auth/           /auth：密碼雜湊、session、全域的 SessionGuard、CurrentUser
+    │   │   ├── migration/      sea-orm-migration 的 migration，啟動時套用
+    │   │   ├── entity/         SeaORM entity：users、groups、成員、邀請、分類、收支、份額、結算、轉帳
+    │   │   ├── auth/           /auth：密碼雜湊、session（tower-sessions）、全域的 SessionGuard、CurrentUser
     │   │   ├── access/         GroupGuard：成員檢查與 404／403 政策、Membership
     │   │   ├── balance/        餘額計算與 revision，給群組、收支、結算共用
     │   │   ├── group/          /groups、成員、邀請
@@ -181,6 +181,10 @@ examples/ledger
 - **資料庫約束是唯一的真相。** 使用者名稱、同群組同類型的分類名稱是 unique key，刪除還有紀錄的分類會違反 foreign key。service 不先查再寫，而是把 `DbErr::sql_err()` 分類成 domain error。
 - **domain error 與 HTTP 分開。** service 回傳各模組的 error，filter 決定狀態碼；共用的 401、404、403 由 `AppFilter` 處理。沒有 filter 的 `DbErr` 一律是不透露細節的 500。
 - **密碼與 session。** Argon2id 雜湊在 `spawn_blocking` 裡執行，不卡住 async runtime。帳號不存在時也會驗證一個假的雜湊，所以從回應時間看不出帳號是否存在。
+- **session 直接用 axum 生態系的套件。** hornero 不包裝 axum，所以 session 用 [tower-sessions](https://docs.rs/tower-sessions)：它讀寫 cookie，把 `Session` 放進每個 request；資料由 tower-sessions-sqlx-store 存在同一個 SQLite 的 `tower_sessions` 表，和 SeaORM 共用連線池。
+  - **掛載方式**：tower layer 要在應用建立前交給 `Hornero::layer`，但 store 需要 DI 建立的連線池。所以 `auth/session.rs` 的 `Sessions` 是一個 provider，也是全域的 DI middleware（`AppMiddleware<Sessions>`），在 `handle` 裡把 layer 包在 axum 的 `Next` 外面，因為 `Next` 本身就是 tower service。
+  - **用法**：handler 直接把 `tower_sessions::Session` 當參數，`SessionGuard` 也用同一個 extractor 讀它。
+  - **取捨**：store 直接用 session id 當資料表的 key，所以資料庫外洩時，未過期的 session 可以直接拿來用。
 
 前端的圖表是手寫的 SVG：收入（藍）與支出（橘）兩個顏色經過色覺辨識檢查，每張圖都有圖例、hover / 鍵盤 focus 的 tooltip，以及可以切換的表格檢視。餘額除了顏色，也一定用「應收／應付」的文字表示。
 
@@ -190,7 +194,7 @@ examples/ledger
 
 | 層級 | 位置 | 測什麼 | 指令 |
 |---|---|---|---|
-| API unit test | `apps/backend/src/**` 的 `#[cfg(test)]` | 分帳的進位與共用向量、最少轉帳（與暴力枚舉比對）、餘額的正負號、cookie、驗證規則的邊界、錯誤的狀態碼 | `cargo test -p ledger --lib` |
+| API unit test | `apps/backend/src/**` 的 `#[cfg(test)]` | 分帳的進位與共用向量、最少轉帳（與暴力枚舉比對）、餘額的正負號、驗證規則的邊界、錯誤的狀態碼 | `cargo test -p ledger --lib` |
 | API 整合測試 | `apps/backend/tests/api/` | 經過路由、guard、驗證、filter 與真的 SQLite 的每個端點：登入與 session 過期、非成員一律 404、權限的 403、邀請、分帳、結算與 revision、群組之間互不影響、500 不洩漏 SQL、舊資料庫拒絕啟動、OpenAPI 文件完整且是最新的 | `cargo test -p ledger --test api` |
 | 前端 unit test | `apps/frontend/test/unit` | 分帳（共用向量）、金額、日期、圖表刻度、API 錯誤與 401 的處理、登入後的導向只接受站內路徑 | `pnpm test` |
 | 前端元件測試 | `apps/frontend/test/nuxt` | 收支表單：預設付款人與分攤、三種分帳的即時預覽、指定金額不平衡時不能送出、權限與已退出成員時唯讀；分類表單 | `pnpm test` |
@@ -198,7 +202,7 @@ examples/ledger
 
 前端的指令在 `apps/frontend` 執行，`pnpm typecheck` 也會檢查所有測試檔。
 
-- **整合測試**用 hornero-testing 的 `TestClient`，它沒有 cookie jar：輔助函式從 `Set-Cookie` 取出 token，為每個使用者建立帶著 `cookie` header 的 client。密碼雜湊參數調到最低，測試才跑得快。
+- **整合測試**用 hornero-testing 的 `TestClient`。每個使用者一個 `with_cookies()` 的 client，像瀏覽器一樣保存 session cookie。密碼雜湊參數調到最低，測試才跑得快。
 - **unit test** 跑在 Node.js，時區固定為 Asia/Taipei：日期一律用本地時間，比 UTC 快的時區才測得出「午夜過後日期少一天」的錯誤。
 - **元件測試**用 [`@nuxt/test-utils`](https://nuxt.com/docs/getting-started/testing) 在 Nuxt 環境裡掛載元件，只把 `useApi` 換成假的，其他 composable 都是真的。
 - **e2e** 用 [Playwright](https://playwright.dev/)。它會自己啟動一組 API（port 3101，每次都用全新的暫存 SQLite 檔，結束後刪除）和前端（port 3110，build 到 `.nuxt-e2e`），所以正在跑的 `cargo run`、`pnpm dev` 和 `ledger.db` 都不受影響。每個測試註冊自己的使用者，而群組只有成員看得到，所以測試之間互不干擾，可以平行執行。多人的情境用多個 browser context，每個 context 是一個登入中的人。第一次執行前要下載瀏覽器：`pnpm exec playwright install chromium`。失敗時的 trace 在 `test-results/`，用 `pnpm exec playwright show-trace <檔案>` 查看。

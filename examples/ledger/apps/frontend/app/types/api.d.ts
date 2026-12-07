@@ -1380,7 +1380,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Only the owner may delete the group */
+            /** @description Only the group's owner may do this */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -1451,7 +1451,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Only the owner may rename the group */
+            /** @description Only the group's owner may do this */
             403: {
                 headers: {
                     [name: string]: unknown;

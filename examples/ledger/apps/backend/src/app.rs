@@ -8,8 +8,8 @@ use serde::Deserialize;
 use crate::auth::{AuthConfig, AuthModule};
 use crate::category::CategoryModule;
 use crate::group::GroupModule;
+use crate::migration::MigrationModule;
 use crate::report::ReportModule;
-use crate::schema::SchemaModule;
 use crate::settlement::SettlementModule;
 use crate::transaction::TransactionModule;
 
@@ -36,7 +36,7 @@ pub struct DatabaseConfig {
     }),
     // Swagger UI at `/api/docs`, the document at `/api/docs/openapi.json`.
     OpenApiModule::for_root(crate::openapi::config()),
-    SchemaModule,
+    MigrationModule,
     AuthModule,
     GroupModule,
     CategoryModule,

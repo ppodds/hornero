@@ -1,27 +1,37 @@
 use hornero::axum::http::StatusCode;
 use hornero_sea_orm::Db;
 use ledger::auth::dto::User;
+use ledger::auth::session::COOKIE;
 use ledger::entity::Role;
 use sea_orm::ConnectionTrait;
 use serde_json::{Value, json};
+use tower_sessions::cookie::time::Duration;
+use tower_sessions::cookie::{Cookie, SameSite};
 
 use crate::support::*;
 
 #[tokio::test]
 async fn registering_logs_in_and_starts_a_personal_ledger() {
     let app = start().await;
-    let response = app
-        .client()
+    let alice = app.client().with_cookies();
+    let response = alice
         .post("/api/auth/register")
         .json(&json!({ "username": "  Alice ", "display_name": " Alice Chen ", "password": PASSWORD }))
         .await
         .assert_status(StatusCode::CREATED);
     assert_eq!(response.header("location"), Some("/api/auth/me"));
-    let cookie = response.header("set-cookie").unwrap();
-    for attribute in ["HttpOnly", "SameSite=Lax", "Path=/api", "Max-Age=2592000"] {
-        assert!(cookie.contains(attribute), "{cookie} lacks {attribute}");
-    }
-    assert!(!cookie.contains("Secure"), "plain HTTP unless configured");
+    let cookie = Cookie::parse(response.header("set-cookie").unwrap()).unwrap();
+    assert_eq!(cookie.name(), COOKIE);
+    assert_eq!(cookie.http_only(), Some(true));
+    assert_eq!(cookie.same_site(), Some(SameSite::Lax));
+    assert_eq!(cookie.path(), Some("/api"));
+    assert_eq!(cookie.secure(), None, "plain HTTP unless configured");
+    // 30 days from the login, counted down to the moment the cookie was written.
+    let max_age = cookie.max_age().expect("a Max-Age");
+    assert!(
+        Duration::days(30) - Duration::minutes(1) <= max_age && max_age <= Duration::days(30),
+        "{cookie}"
+    );
     assert!(!response.text().contains("password"), "{}", response.text());
     let user: User = response.json();
     assert_eq!(
@@ -29,7 +39,6 @@ async fn registering_logs_in_and_starts_a_personal_ledger() {
         ("alice", "Alice Chen")
     );
 
-    let alice = client_with(&app, &session_token(&response));
     let me: User = alice
         .get("/api/auth/me")
         .await
@@ -97,12 +106,19 @@ async fn logging_in_says_nothing_about_which_part_was_wrong() {
     assert_eq!(wrong_password["detail"], "invalid username or password");
 
     // Any case logs in, and every login is a new session.
-    let first = login("Alice", PASSWORD).await.assert_status(StatusCode::OK);
-    let second = login("alice", PASSWORD).await.assert_status(StatusCode::OK);
-    assert_eq!(first.json::<User>().username, "alice");
+    let (first, second) = (app.client().with_cookies(), app.client().with_cookies());
+    for (client, username) in [(&first, "Alice"), (&second, "alice")] {
+        let user: User = client
+            .post("/api/auth/login")
+            .json(&json!({ "username": username, "password": PASSWORD }))
+            .await
+            .assert_status(StatusCode::OK)
+            .json();
+        assert_eq!(user.username, "alice");
+    }
     assert_ne!(session_token(&first), session_token(&second));
-    for token in [session_token(&first), session_token(&second)] {
-        client_with(&app, &token)
+    for client in [&first, &second] {
+        client
             .get("/api/auth/me")
             .await
             .assert_status(StatusCode::OK);
@@ -113,13 +129,21 @@ async fn logging_in_says_nothing_about_which_part_was_wrong() {
 async fn logging_out_ends_the_session() {
     let app = start().await;
     let alice = register(&app, "alice").await;
+    let token = session_token(&alice);
     let response = alice
         .post("/api/auth/logout")
         .await
         .assert_status(StatusCode::NO_CONTENT);
-    let cleared = response.header("set-cookie").unwrap();
-    assert!(cleared.starts_with("ledger_session=;") && cleared.contains("Max-Age=0"));
+    let cleared = Cookie::parse(response.header("set-cookie").unwrap()).unwrap();
+    assert_eq!((cleared.name(), cleared.value()), (COOKIE, ""));
+    assert_eq!(cleared.max_age(), Some(Duration::ZERO));
+    assert_eq!(alice.cookie(COOKIE), None, "the cookie is cleared");
     alice
+        .get("/api/auth/me")
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    // The session ended on the server too: a copy of the cookie is no good.
+    client_with(&app, &token)
         .get("/api/auth/me")
         .await
         .assert_status(StatusCode::UNAUTHORIZED);
@@ -145,7 +169,7 @@ async fn sessions_expire() {
         .assert_status(StatusCode::OK);
     app.get::<Db>()
         .conn()
-        .execute_unprepared("UPDATE sessions SET expires_at = '2020-01-01T00:00:00+00:00'")
+        .execute_unprepared("UPDATE tower_sessions SET expiry_date = '2020-01-01 00:00:00+00:00'")
         .await
         .unwrap();
     let problem: Value = alice

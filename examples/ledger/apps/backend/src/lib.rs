@@ -3,7 +3,7 @@
 //! document, consumed by the Nuxt front end in `../frontend`. Read it top-down:
 //!
 //! * [`app`] – the root module: configuration, database, documentation, feature modules.
-//! * [`schema`] – the tables, created at startup, and the check against old databases.
+//! * [`migration`] – the tables, as sea-orm-migration migrations applied at startup.
 //! * [`entity`] – the SeaORM entities, shared by the feature modules that query them.
 //! * [`auth`] – accounts, cookie sessions, and the global guard that requires one.
 //! * [`access`] – the guard that keeps each group to its members.
@@ -20,9 +20,9 @@ pub mod category;
 pub mod common;
 pub mod entity;
 pub mod group;
+pub mod migration;
 pub mod openapi;
 pub mod report;
-pub mod schema;
 pub mod secret;
 pub mod settlement;
 pub mod transaction;

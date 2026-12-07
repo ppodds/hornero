@@ -1,10 +1,11 @@
-use hornero::axum::http::header::{HeaderName, LOCATION, SET_COOKIE};
+use hornero::axum::http::header::{HeaderName, LOCATION};
 use hornero::prelude::*;
 use hornero_validation::Valid;
+use tower_sessions::Session;
 
 use super::dto::{Login, Register, User};
 use super::service::AuthService;
-use super::{CurrentUser, Public, SessionCookie};
+use super::{CurrentUser, Public};
 use crate::API_PREFIX;
 
 /// `/auth`: accounts and sessions. Everything but `/me` is public.
@@ -29,14 +30,12 @@ impl AuthController {
     #[api_response(409, description = "The username is taken, in any case")]
     async fn register(
         &self,
+        session: Session,
         Valid(Json(input)): Valid<Json<Register>>,
-    ) -> Result<(StatusCode, [(HeaderName, String); 2], Json<User>), HttpError> {
-        let (user, token) = self.auth.register(input).await?;
-        let headers = [
-            (LOCATION, format!("{API_PREFIX}/auth/me")),
-            (SET_COOKIE, self.auth.cookie(&token)),
-        ];
-        Ok((StatusCode::CREATED, headers, Json(user)))
+    ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<User>), HttpError> {
+        let user = self.auth.register(input, &session).await?;
+        let location = [(LOCATION, format!("{API_PREFIX}/auth/me"))];
+        Ok((StatusCode::CREATED, location, Json(user)))
     }
 
     /// Logs in.
@@ -51,10 +50,10 @@ impl AuthController {
     )]
     async fn login(
         &self,
+        session: Session,
         Valid(Json(input)): Valid<Json<Login>>,
-    ) -> Result<([(HeaderName, String); 1], Json<User>), HttpError> {
-        let (user, token) = self.auth.login(input).await?;
-        Ok(([(SET_COOKIE, self.auth.cookie(&token))], Json(user)))
+    ) -> Result<Json<User>, HttpError> {
+        Ok(Json(self.auth.login(input, &session).await?))
     }
 
     /// Logs out.
@@ -63,17 +62,9 @@ impl AuthController {
     #[post("/logout")]
     #[meta(Public)]
     #[api_response(204, description = "Logged out; the cookie is cleared")]
-    async fn logout(
-        &self,
-        SessionCookie(token): SessionCookie,
-    ) -> Result<(StatusCode, [(HeaderName, String); 1]), HttpError> {
-        if let Some(token) = token {
-            self.auth.logout(&token).await?;
-        }
-        Ok((
-            StatusCode::NO_CONTENT,
-            [(SET_COOKIE, self.auth.clear_cookie())],
-        ))
+    async fn logout(&self, session: Session) -> Result<StatusCode, HttpError> {
+        self.auth.logout(&session).await?;
+        Ok(StatusCode::NO_CONTENT)
     }
 
     /// The logged-in user.

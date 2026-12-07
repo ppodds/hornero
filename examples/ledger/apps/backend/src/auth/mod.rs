@@ -1,5 +1,5 @@
 //! Accounts and sessions: `/auth`, and the guard that makes every other route require a
-//! session cookie.
+//! session cookie. Sessions come from tower-sessions, see [`session`].
 //!
 //! A session is an HttpOnly cookie rather than a bearer token: the front end reaches the API
 //! through its own origin, so the browser sends the cookie with no CORS, and scripts cannot read
@@ -7,14 +7,13 @@
 //! the API never answers; with `SameSite=Lax` on top, that is enough CSRF protection here.
 
 pub mod controller;
-pub mod cookie;
 pub mod dto;
 pub mod error;
 pub mod guard;
 pub mod password;
 pub mod service;
+pub mod session;
 
-use std::convert::Infallible;
 use std::ops::Deref;
 
 use hornero::axum::extract::FromRequestParts;
@@ -28,6 +27,7 @@ use self::error::{AuthError, AuthErrorFilter};
 use self::guard::SessionGuard;
 use self::password::Passwords;
 use self::service::AuthService;
+use self::session::Sessions;
 use crate::group::GroupModule;
 
 /// The `[auth]` section of the configuration.
@@ -79,23 +79,14 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
     }
 }
 
-/// The session token the request carries, if any, for the routes that work either way.
-pub struct SessionCookie(pub Option<String>);
-
-impl<S: Send + Sync> FromRequestParts<S> for SessionCookie {
-    type Rejection = Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
-        Ok(Self(cookie::token(&parts.headers).map(str::to_owned)))
-    }
-}
-
 #[module(
     imports = [GroupModule],
     controllers = [AuthController],
     providers = [
         AuthService,
         Passwords,
+        Sessions,
+        AppMiddleware<Sessions>,
         SessionGuard,
         AppGuard<SessionGuard>,
         AuthErrorFilter,

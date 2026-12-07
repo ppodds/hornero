@@ -73,18 +73,22 @@
   - `display_name`：trim 後 1–50 個字元，不可全為空白（沿用 `common::not_blank`，`common.rs:6-11`）。
   - `password`：8–128 個字元，不 trim、沒有組成規則；上限是為了限制雜湊成本。
   - 成功時回 201，`Location: /api/auth/me`，body 是 `User`，並同時登入（`Set-Cookie`）。D1 採預設時，在同一個 DB transaction 內建立「我的帳本」群組。
-- **登入** `POST /api/auth/login`，body `{ username, password }`：成功回 200 與 `User`，並發一個**新的** session（每次登入都換新 token，避免 session fixation），同時刪除該使用者已過期的 session。帳號不存在或密碼錯誤一律回 401，訊息相同（`invalid username or password`），不透露是哪一個錯。
-- **登出** `POST /api/auth/logout`：公開且冪等。有有效 session 就刪除；不論如何都回 204，並送出 `Max-Age=0` 的 cookie 清除它。
+- **登入** `POST /api/auth/login`，body `{ username, password }`：成功回 200 與 `User`，並發一個**新的** session（每次登入都換新的 session id，避免 session fixation），同時刪除所有已過期的 session。帳號不存在或密碼錯誤一律回 401，訊息相同（`invalid username or password`），不透露是哪一個錯。
+- **登出** `POST /api/auth/logout`：公開且冪等。有有效 session 就刪除；不論如何都回 204。request 帶著 session cookie 時，回應送出 `Max-Age=0` 的 cookie 清除它。
 - **目前使用者** `GET /api/auth/me`：200 回 `User`，沒有或無效的 session 回 401。SPA 啟動時用它判斷是否已登入。
 - **密碼儲存**：Argon2id（`argon2` crate，PHC 字串）。雜湊與驗證是 CPU 密集的工作，放進 `tokio::task::spawn_blocking`。參數由設定決定（見 7.3），讓測試與 e2e 可以用便宜的參數。
-- **Session**：
-  - token 是 32 bytes CSPRNG 亂數，base64url 編碼後放在 cookie。資料庫只存 SHA-256（hex），資料庫外洩也拿不到可用的 session。
-  - cookie：`ledger_session=<token>; HttpOnly; SameSite=Lax; Path=/api; Max-Age=<ttl>`，`Secure` 依設定（預設 false，因為範例在 `http://localhost` 執行）。
-  - 有效期是固定的 30 天（可設定），不做滑動延長。過期的 session 視為不存在（401）。
+- **Session**（2026-12-06 修改：原本是自己寫的 `sessions` 表與 cookie 處理，改用 axum 生態系的套件，因為 hornero 的設計就是直接使用 axum 生態系）：
+  - 用 `tower-sessions`，資料由 `tower-sessions-sqlx-store` 的 `SqliteStore` 存在同一個資料庫的 `tower_sessions` 表，和 SeaORM 共用連線池。表由 store 在啟動時建立，不在 SeaORM 的 schema 裡。
+  - session id 是 tower-sessions 產生的 128 bits 亂數。store 直接用它當 key，所以資料庫外洩時，未過期的 session 可以直接使用。這是採用官方 store 的取捨；原本的設計只存 SHA-256。
+  - cookie：`ledger_session=<id>; HttpOnly; SameSite=Lax; Path=/api; Max-Age=<剩餘秒數>`，`Secure` 依設定（預設 false，因為範例在 `http://localhost` 執行）。
+  - 有效期是固定的 30 天（可設定），不做滑動延長：登入時設定 `Expiry::AtDateTime`，之後不再修改 session，所以 store 不會延長它。過期的 session 不會被載入，視為不存在（401）。
+  - 掛載方式：store 需要 DI 建立的連線池，所以 `Sessions` 是一個 provider，以 `AppMiddleware<Sessions>` 註冊成全域 middleware，在裡面把 `SessionManagerLayer` 包在 axum 的 `Next` 外面。handler 與 `SessionGuard` 都用 tower-sessions 的 `Session` extractor。
 - **為什麼用 cookie，不用 bearer**：前端經 Nuxt `/api/**` proxy 與 API 同源（`nuxt.config.ts:31-34`），cookie 不需要 CORS；HttpOnly 讓 XSS 拿不到 token；`examples/todo` 已經示範 bearer（`examples/todo/src/auth/mod.rs:71-98`），ledger 改示範 cookie 與 `SecurityScheme::api_key_cookie`，對框架展示的覆蓋面更好。CSRF：所有寫入都是 JSON body（跨站請求需要 CORS preflight，API 不回 CORS header）或 DELETE（同樣需要 preflight），再加上 `SameSite=Lax`，對範例來說足夠；在 README 說明這個前提。
 - Swagger UI 的「Authorize」無法替瀏覽器設定 cookie（瀏覽器限制）。文件說明改為：在 Swagger UI 先執行 `POST /api/auth/login`，瀏覽器會保存 cookie，之後的「Try it out」就會帶上。
 
 ### 4.2 既有資料與 `ledger.db`（P0）
+
+> 2026-12-06 修改：下面的 `PRAGMA user_version` 做法已改用 sea-orm-migration（`apps/backend/src/migration/`），理由和 session 改用 tower-sessions 相同：直接使用生態系的套件，不自己維護。啟動時先檢查：資料庫有 `categories` 或 `transactions` 表、卻沒有 `seaql_migrations` 時拒絕啟動，訊息同下；接著執行 `Migrator::up`。
 
 - 目前每個模組用 lifecycle hook 執行 `CREATE TABLE IF NOT EXISTS`（`category/schema.rs:32-45`、`transaction/schema.rs:15-29`），不會修改已存在的表。舊的 `ledger.db` 缺少新欄位，新程式碰到它只會在 request 時出現 500，這是最傷信任的失敗方式。
 - 新增一個 `SchemaVersion` provider，所有模組的 schema provider 都依賴它，所以它的 `on_module_init` 會最先執行（hook 依依賴順序執行，`docs/guide/07-lifecycle.md:9`）：
@@ -277,8 +281,8 @@ plan(balances) -> Plan { transfers, optimal }
 ### 5.3 OpenAPI
 
 - 安全機制：`SessionGuard` 實作 `ApiSecurity`，scheme 名稱 `session`，`SecurityScheme::api_key_cookie("ledger_session")`（`hornero-openapi/src/security.rs:83-88`）；`required(route)` 在路由有 `#[meta(Public)]` 時回 false（`security.rs:32-35` 的文件就是這個用法）。公開的三個 auth 路由在文件中不會出現鎖頭。
-- 401 的文件：`SessionGuard` 以 `?` 拋出 domain error `AuthError::Unauthenticated`，由全域的 `AppFilter<AuthErrorFilter>` 轉成 401；這個 filter 實作 `ApiErrors`，`applies` 為「非公開路由」。全域 filter 也算在路由的 filter 裡（`hornero-core/src/web/routes.rs:107-112`、`hornero-openapi/src/document.rs:569-588`），所以每個受保護的路由都會自動記錄 401。不需要另外用 `OpenApiConfig::modify`。
-- 404／403 的文件：`AccessErrorFilter` 以 `AppFilter` 註冊，`ApiErrors::applies` 分別為「路徑含 `{group_id}`」（404）與「路由有 `#[meta(OwnerOnly)]`」（403）。注意：同一個狀態碼只保留第一個 filter 的說明，而 controller 的 filter 排在全域之前，所以 `TransactionErrorFilter` 的 404 說明要寫成涵蓋兩種情況（`No such transaction in this group, or no such group`）。
+- 401 的文件：`SessionGuard` 以 `?` 拋出 domain error `AuthError::Unauthenticated`，由全域的 `AppFilter<AuthErrorFilter>` 轉成 401；這個 filter 實作 `ApiErrors`，`responses(route)` 只對非公開路由列出 401。全域 filter 也算在路由的 filter 裡（`hornero-core/src/web/routes.rs:107-112`、`hornero-openapi/src/document.rs:569-588`），所以每個受保護的路由都會自動記錄 401。不需要另外用 `OpenApiConfig::modify`。
+- 404／403 的文件：`AccessErrorFilter` 以 `AppFilter` 註冊，`ApiErrors::responses(route)` 對路徑含 `{group_id}` 的路由列出 404，對有 `#[meta(OwnerOnly)]` 的路由列出 403。注意：同一個狀態碼只保留第一個 filter 的說明，而 controller 的 filter 排在全域之前，所以 `TransactionErrorFilter` 的 404 說明要寫成涵蓋兩種情況（`No such transaction in this group, or no such group`）。
 - 新增 tag：`Auth`、`Groups`、`Members`、`Settlements`（餘額、方案、結算）；`openapi.rs` 的 `DESCRIPTION` 補上登入方式與 Swagger UI 的使用說明。
 - `document_location`（`openapi.rs:37-51`）會替每個 POST 的 201 補上 `Location`，所以每個回 201 的端點都必須真的送出 `Location`（register 送 `/api/auth/me`）。
 
@@ -287,7 +291,7 @@ plan(balances) -> Plan { transfers, optimal }
 | 表 | 欄位 | 約束 |
 |---|---|---|
 | `users` | `id`, `username`, `display_name`, `password_hash`, `created_at` | `username` unique（已轉小寫） |
-| `sessions` | `id`, `user_id`, `token_hash`, `created_at`, `expires_at` | `token_hash` unique；`user_id` FK cascade |
+| `tower_sessions` | `id`, `data`, `expiry_date` | 由 `tower-sessions-sqlx-store` 建立與管理，不是 SeaORM entity |
 | `groups` | `id`, `name`, `revision`（預設 0）, `created_at`, `updated_at` | |
 | `group_members` | `group_id`, `user_id`, `role`（`owner`/`member`）, `joined_at` | PK (`group_id`, `user_id`)；`group_id` FK cascade |
 | `categories` | 既有欄位 + `group_id` | unique (`group_id`, `kind`, `name`)；`group_id` FK cascade |
@@ -307,7 +311,7 @@ plan(balances) -> Plan { transfers, optimal }
 hornero 不支援循環 import（`docs/guide/03-modules.md:387`、`15-from-nestjs.md:23`），所以把共用的部分放在下層：
 
 ```text
-AuthModule        users、sessions、PasswordHasher、SessionService、UserService(export)、
+AuthModule        users、Sessions + AppMiddleware<Sessions>（tower-sessions）、PasswordHasher、UserService(export)、
                   AuthController(/auth)、SessionGuard + AppGuard<SessionGuard>（全域）、
                   AppFilter<AuthErrorFilter>、CurrentUser（proof extractor）、Public（metadata）
 AccessModule      GroupGuard(export)、Membership（proof extractor）、OwnerOnly（metadata）、
@@ -356,7 +360,7 @@ parallelism = 1
 2. **`HttpError::unauthorized` 固定加上 `WWW-Authenticate: Bearer`**（`hornero-core/src/error.rs:54-59`）：對 cookie 驗證來說語意不對。`AuthErrorFilter` 改用 `HttpError::new(StatusCode::UNAUTHORIZED, ..)`。
 3. **由 guard 處理的 path 參數，handler 仍然要 extract**：handler 解出的 path 參數數量與路徑不同時，OpenAPI 會產生警告（`hornero-openapi/src/document.rs:217-226`），`every_route_is_fully_documented` 就會失敗。handler 要寫 `Path((group_id, id)): Path<(i32, i32)>`，或使用 `#[derive(IntoParams)] #[into_params(parameter_in = Path)]` 的 `GroupItemPath { group_id, id }`。
 4. **guard 讀 path 參數**：目前 repo 裡沒有任何 guard 這樣做，也沒有任何 controller 前綴帶參數。依 `chain.rs` 的結構應該可行，但要先寫一個整合測試確認（巢狀路由 + guard 讀取 + 非整數 `group_id` 回 400）。
-5. **沒有 migration**：見 4.2，用 `PRAGMA user_version` 在啟動時直接失敗。
+5. **沒有 migration**：見 4.2，原本用 `PRAGMA user_version` 在啟動時直接失敗，後來改用 sea-orm-migration。
 6. **單一連線的測試資料庫**（`tests/api.rs:17-22`，`max_connections: 1`）：開著 `db.begin()` 時，任何透過 `self.db.conn()` 的查詢（例如目前的 `CategoryService::find`，`category/service.rs:34-36`）都會等不到連線而卡住。transaction 內的讀取必須傳入 `&txn`（`impl ConnectionTrait`），或在 `begin()` 之前做完。
 7. **`TestClient` 沒有 cookie jar**（`hornero-testing/src/lib.rs:189-200`）：測試輔助函式從 `Set-Cookie` 取出 token，再用 `client.with_header("cookie", ..)` 建立每個使用者自己的 client。
 8. **Nuxt proxy 是否原樣轉送 `Set-Cookie` 與 `Cookie`**：尚未驗證。e2e 的登入測試本身就會驗證這件事。
@@ -406,7 +410,7 @@ parallelism = 1
 - **報表**：A 群組的收支不會出現在 B 群組的報表中；結算轉帳不計入收入或支出。
 - **OpenAPI**：有名為 `session` 的 cookie apiKey scheme；公開路由沒有 `security`；受保護的路由有 `security` 與 401；群組路由有 404；`every_route_is_fully_documented` 與 `the_committed_openapi_document_is_current`（`tests/api.rs:72-99`）照常通過。
 - **舊資料庫**：對一個含有舊 `categories` 表、`user_version = 0` 的資料庫啟動，得到 boot error，訊息提到刪除 `ledger.db`。
-- 既有的 `storage_failures_are_opaque_500s`（`tests/api.rs:503-536`）改為先登入再刪表（刪掉 `sessions` 時 guard 的錯誤也必須是不透露細節的 500）。
+- 既有的 `storage_failures_are_opaque_500s`（`tests/api.rs:503-536`）改為先登入再刪表（刪掉 `tower_sessions` 時 guard 的錯誤也必須是不透露細節的 500）。
 
 ### 9.3 前端 unit 與元件測試（`pnpm test`）
 
@@ -484,7 +488,7 @@ parallelism = 1
 | 7.1：`GroupModule` import `AuthModule` | 反過來：`AuthModule` import `GroupModule` | 註冊要在同一個資料庫交易裡呼叫 `GroupService::create_in` 建立「我的帳本」；群組模組本身只需要 `CurrentUser`，不需要 import 任何 auth 的 provider |
 | 9.2：`tests/api.rs` | `tests/api/`：同一個測試執行檔，依主題拆成 `auth`、`groups`、`categories`、`transactions`、`reports`、`settlements`、`platform` 七個模組，共用 `support.rs` | 合在一起超過兩千行 |
 | 5.1 | 多了 `GET /groups/{group_id}/members/{user_id}` | 接受邀請回 201 時，`Location` 指向這位成員，這個網址應該真的存在 |
-| 5.3：`AccessErrorFilter` 的 `ApiErrors` 對 `OwnerOnly` 路由記錄 403 | owner 限定的路由各自用 `#[api_response(403, ..)]` 記錄 | `ApiErrors::responses()` 是一份固定的清單，套用到哪些路由都一樣，無法讓 404 套用到所有群組路由、403 只套用到 owner 限定的路由 |
+| 5.3：`AccessErrorFilter` 的 `ApiErrors` 對 `OwnerOnly` 路由記錄 403 | owner 限定的路由各自用 `#[api_response(403, ..)]` 記錄 | `ApiErrors::responses()` 是一份固定的清單，套用到哪些路由都一樣，無法讓 404 套用到所有群組路由、403 只套用到 owner 限定的路由。後來 hornero 把它改成 `responses(route)`，`AccessErrorFilter` 現在自己記錄 403，handler 上的這兩個 `#[api_response(403, ..)]` 已經拿掉 |
 | 6：`transactions` 的複合 index (`group_id`, `date`) | 單欄位 index | SeaORM entity 的 `indexed` 只產生單欄位 index；範例的資料量不需要複合 index |
 | 4.5：不存在或別的群組的分類是另一種錯誤 | 併入 `TransactionError::Invalid`，以欄位錯誤（`category_id`）回 422 | 與 5.2 的 422 政策一致，前端用同一段程式顯示 |
 | 4.3：`POST /groups/{group_id}/invites { expires_in_days? }` | body 必須存在，可以是 `{}` | `Json<T>` extractor 需要 body；欄位本身仍是選填，預設 7 天 |
@@ -496,7 +500,7 @@ parallelism = 1
 
 - **第 3、4 點（guard 讀 path 參數、handler 仍要 extract）**：可行。`GroupGuard` 用 `Path::<GroupPath>::from_request_parts(ctx.parts, &())` 取得 `group_id`，不是數字時回 400（`platform::the_group_guard_reads_the_path`）。handler 一律 extract 所有 path 參數，例如 `Path((group_id, id)): Path<(i32, i32)>`。
 - **第 8 點（Nuxt proxy 轉送 cookie）**：可以，e2e 的登入、登出與多人流程都經過代理。
-- **新發現的缺口**：hornero 從回傳型別的**語法**推導 response body，所以 `type Created<T> = (StatusCode, [(HeaderName, String); 1], Json<T>)` 這種別名會讓 201 的 body 從文件中消失，而且 `hornero::openapi::warnings` 不會發出警告。做法是直接寫出完整的 tuple（README 的「OpenAPI 文件從哪裡來」有註明），並新增整合測試 `platform::every_success_but_204_documents_its_body`，以後再有人用別名就會失敗。
+- **新發現的缺口**：hornero 從回傳型別的**語法**推導 response body，所以 `type Created<T> = (StatusCode, [(HeaderName, String); 1], Json<T>)` 這種別名會讓 201 的 body 從文件中消失，而且 `hornero::openapi::warnings` 不會發出警告。做法是直接寫出完整的 tuple（README 的「OpenAPI 文件從哪裡來」有註明），並新增整合測試 `platform::every_success_but_204_documents_its_body`，以後再有人用別名就會失敗。後來 hornero 補上了這個 warning（回傳型別認不出來、使得成功回應沒有 body 時，`warnings` 會列出來），所以這條測試已經移除，由 `every_route_is_fully_documented` 涵蓋。
 - **`RouteContext` 無法在框架外建立**：filter 的單元測試改為測試每個 error 的 `http()` 方法（filter 只是呼叫它）。
 
 ### 12.3 第 11 節的指令

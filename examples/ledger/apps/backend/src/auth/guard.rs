@@ -1,6 +1,8 @@
 use hornero::RouteInfo;
+use hornero::axum::extract::FromRequestParts;
 use hornero::openapi::{ApiSecurity, SecurityScheme};
 use hornero::prelude::*;
+use tower_sessions::Session;
 
 use super::error::AuthError;
 use super::service::AuthService;
@@ -18,12 +20,14 @@ impl Guard for SessionGuard {
         if ctx.route.meta::<Public>().is_some() {
             return Ok(());
         }
-        let token = super::cookie::token(&ctx.parts.headers).ok_or(AuthError::Unauthenticated)?;
+        // tower-sessions' own extractor: the `Sessions` middleware ran before every guard.
+        let session = Session::from_request_parts(ctx.parts, &())
+            .await
+            .map_err(|(status, message)| HttpError::new(status, message))?;
         let user = self
             .auth
-            .authenticate(token)
-            .await
-            .map_err(AuthError::Storage)?
+            .authenticate(&session)
+            .await?
             .ok_or(AuthError::Unauthenticated)?;
         ctx.parts.extensions.insert(CurrentUser(user));
         Ok(())
@@ -37,7 +41,7 @@ impl ApiSecurity for SessionGuard {
     fn scheme() -> (&'static str, SecurityScheme) {
         (
             "session",
-            SecurityScheme::api_key_cookie(super::cookie::NAME)
+            SecurityScheme::api_key_cookie(super::session::COOKIE)
                 .description("Set by `POST /api/auth/login` and `POST /api/auth/register`"),
         )
     }
