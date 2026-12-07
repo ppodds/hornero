@@ -71,7 +71,7 @@ struct AppModule;
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     tracing_subscriber::fmt::init();
-    Hornero::new(AppModule).listen("127.0.0.1:3000").await
+    Hornero::new(AppModule).listen("127.0.0.1:8000").await
 }
 ```
 
@@ -79,8 +79,8 @@ async fn main() -> Result<(), BoxError> {
 
 ```sh
 cargo run
-curl localhost:3000/hello/hornero      # hello, hornero
-curl -i localhost:3000/nope         # 404，Content-Type: application/problem+json
+curl localhost:8000/hello/hornero      # hello, hornero
+curl -i localhost:8000/nope         # 404，Content-Type: application/problem+json
 ```
 
 在 hornero 的 repository 裡，這個範例就是 `docs/examples/hello.rs`，可以直接執行：`cargo run -p hornero-docs --example hello`。

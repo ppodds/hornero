@@ -1,0 +1,21 @@
+# Every key can be overridden with a LEDGER_-prefixed environment variable;
+# `__` separates nested keys, e.g. LEDGER_DATABASE__URL=sqlite::memory:
+
+[server]
+address = "127.0.0.1:8000"
+
+[database]
+url = "sqlite://ledger.db?mode=rwc"
+max_connections = 5
+
+[auth]
+session_days = 30
+# true behind HTTPS (LEDGER_AUTH__COOKIE_SECURE=true): the cookie is then never sent over HTTP.
+cookie_secure = false
+
+# Argon2id: OWASP's minimum. The tests and the e2e suite turn it down
+# (LEDGER_AUTH__PASSWORD__MEMORY_KIB=8, ..__ITERATIONS=1): hashing is slow on purpose.
+[auth.password]
+memory_kib = 19456
+iterations = 2
+parallelism = 1

@@ -1,0 +1,35 @@
+[package]
+name = "ledger"
+description = "An expense tracker: a RESTful hornero API with a full OpenAPI document and a Nuxt front end"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hornero = { workspace = true, features = ["swagger-ui"] }
+hornero-config.workspace = true
+hornero-sea-orm = { workspace = true, features = ["sqlite"] }
+hornero-validation.workspace = true
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+garde.workspace = true
+sea-orm = { workspace = true, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-chrono"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+utoipa = { workspace = true, features = ["chrono"] }
+argon2 = "0.5"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.4"
+tower-sessions = { version = "0.15", default-features = false, features = ["axum-core"] }
+tower-sessions-sqlx-store = { version = "0.16", features = ["sqlite"] }
+sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite"] }
+
+[dev-dependencies]
+hornero-testing.workspace = true

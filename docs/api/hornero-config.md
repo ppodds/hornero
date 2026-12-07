@@ -84,7 +84,7 @@ struct Server {
     imports = [
         ConfigModule::for_root(
             Source::new()
-                .defaults(AppConfig { port: 3000, name: "hornero".into() })
+                .defaults(AppConfig { port: 8000, name: "hornero".into() })
                 .toml_str("port = 8080\n[database.pool]\nmax_connections = 5"),
         )
         .load::<AppConfig>()

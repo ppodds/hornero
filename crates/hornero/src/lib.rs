@@ -33,7 +33,7 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), BoxError> {
-//!     Hornero::new(AppModule).listen("0.0.0.0:3000").await
+//!     Hornero::new(AppModule).listen("0.0.0.0:8000").await
 //! }
 //! ```
 //!

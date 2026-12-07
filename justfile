@@ -37,6 +37,20 @@ update-snippets:
 example:
     cd examples/todo && cargo run
 
+# Run the ledger example's API on 127.0.0.1:8000
+ledger-backend:
+    cd examples/ledger/apps/backend && cargo run
+
+# Run the ledger example's Nuxt front end on localhost:3000 (proxies /api to the API)
+ledger-frontend:
+    cd examples/ledger/apps/frontend && pnpm install && pnpm dev
+
+# Test the ledger example: API unit and integration tests, front-end unit and component tests,
+# type checks, then end-to-end tests in a browser (they start their own API and front end)
+ledger-test:
+    cargo test -p ledger
+    cd examples/ledger/apps/frontend && pnpm install && pnpm test && pnpm typecheck && pnpm test:e2e
+
 # Coverage summary (requires cargo-llvm-cov: cargo install cargo-llvm-cov)
 coverage:
     cargo llvm-cov --workspace --summary-only

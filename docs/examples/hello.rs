@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run -p hornero-docs --example hello
-//! curl localhost:3000/hello/hornero
+//! curl localhost:8000/hello/hornero
 //! ```
 
 // ANCHOR: app
@@ -38,7 +38,7 @@ struct AppModule;
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     tracing_subscriber::fmt::init();
-    Hornero::new(AppModule).listen("127.0.0.1:3000").await
+    Hornero::new(AppModule).listen("127.0.0.1:8000").await
 }
 // ANCHOR_END: main
 
