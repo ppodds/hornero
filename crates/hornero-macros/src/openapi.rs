@@ -431,10 +431,17 @@ fn describe_argument(ty: &Type, required: bool, out: &mut Vec<TokenStream>) {
     }
 }
 
-/// Records what a return type says about the success response.
+/// Records what a return type says about the success response. A type that may carry a body
+/// but is not recognized (an alias, a renamed import, `Response`, `impl IntoResponse`) is
+/// recorded too, so the document can warn when the success response ends up without one.
 fn describe_return(ty: &Type, out: &mut Vec<TokenStream>) {
     let private = private();
+    let unrecognized = |ty: &Type, out: &mut Vec<TokenStream>| {
+        let text = type_text(ty);
+        out.push(quote!(__doc.unrecognized_return(#text);));
+    };
     match peel(ty) {
+        // The last element is the body; `()` has none.
         Type::Tuple(tuple) => {
             if let Some(last) = tuple.elems.last() {
                 describe_return(last, out);
@@ -443,9 +450,11 @@ fn describe_return(ty: &Type, out: &mut Vec<TokenStream>) {
         Type::Reference(reference) if is_ident(&reference.elem, "str") => {
             out.push(quote!(__doc.returns("text/plain", #private::SchemaDoc::string(::core::option::Option::None));));
         }
+        // Headers: `[(HeaderName, &str); 1]`.
+        Type::Array(_) => {}
         ty => {
             let Some((name, args)) = last_segment(ty) else {
-                return;
+                return unrecognized(ty, out);
             };
             match name.as_str() {
                 "Result" => {
@@ -466,10 +475,34 @@ fn describe_return(ty: &Type, out: &mut Vec<TokenStream>) {
                 "Html" => {
                     out.push(quote!(__doc.returns("text/html", #private::SchemaDoc::string(::core::option::Option::None));));
                 }
-                _ => {}
+                // Answers without a body.
+                "StatusCode" | "HeaderMap" | "AppendHeaders" | "Redirect" | "NoContent" => {}
+                _ => unrecognized(ty, out),
             }
         }
     }
+}
+
+/// `ty` as written, for a message: `Created<Group>` rather than the token stream's
+/// `Created < Group >`.
+fn type_text(ty: &Type) -> String {
+    let mut text = quote!(#ty).to_string();
+    for (from, to) in [
+        (" < ", "<"),
+        (" >", ">"),
+        (" :: ", "::"),
+        (":: ", "::"),
+        (" ,", ","),
+        ("& ", "&"),
+        ("( ", "("),
+        (" )", ")"),
+        ("[ ", "["),
+        (" ]", "]"),
+        (" ;", ";"),
+    ] {
+        text = text.replace(from, to);
+    }
+    text
 }
 
 /// A `SchemaDoc` expression for `ty`. Containers are unwrapped syntactically so the named types

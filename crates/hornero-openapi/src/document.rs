@@ -134,6 +134,7 @@ impl Builder {
         let OperationDoc {
             body,
             returns,
+            unrecognized_return,
             responses,
             fallible,
             validated,
@@ -158,7 +159,12 @@ impl Builder {
         let explicit_success = responses
             .iter()
             .any(|response| (200..300).contains(&response.status));
+        // The first success response, 204 aside, that is left without a body.
+        let mut bodiless = None;
         if !explicit_success {
+            if inferred.is_none() {
+                bodiless = Some(200);
+            }
             operation
                 .responses
                 .responses
@@ -168,7 +174,12 @@ impl Builder {
             let status = explicit.status;
             let content = match explicit.body {
                 Some(body) => Some(self.content(&label, body)),
-                None if (200..300).contains(&status) && status != 204 => inferred.clone(),
+                None if (200..300).contains(&status) && status != 204 => {
+                    if inferred.is_none() {
+                        bodiless.get_or_insert(status);
+                    }
+                    inferred.clone()
+                }
                 None if status >= 400 => Some(self.problem()),
                 None => None,
             };
@@ -177,6 +188,16 @@ impl Builder {
                 .responses
                 .responses
                 .insert(status.to_string(), response(&description, content));
+        }
+        // A body the signature hides: `#[routes]` only reads the syntax, so an alias or an
+        // opaque type would otherwise lose it without a word.
+        if let (Some(ty), Some(status)) = (unrecognized_return, bodiless) {
+            self.warn(
+                &label,
+                &format!(
+                    "the return type `{ty}` is not recognized, so the {status} response has no body; spell out `Json<T>` in the signature, or add `#[api_response({status}, body = T)]`"
+                ),
+            );
         }
         // The route's exception filters: what its domain errors turn into. The route's own
         // `#[api_response]` was inserted first, so it wins for the same status.
@@ -572,10 +593,7 @@ fn filter_responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
         let Some(errors) = filter.meta::<ErrorsDoc>() else {
             continue;
         };
-        if !(errors.applies)(route) {
-            continue;
-        }
-        for (status, description) in (errors.responses)() {
+        for (status, description) in (errors.responses)(route) {
             if !responses
                 .iter()
                 .any(|(documented, _)| *documented == status)

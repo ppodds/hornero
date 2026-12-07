@@ -366,6 +366,7 @@ pub struct OperationDoc {
     pub(crate) params: Vec<ParamsDoc>,
     pub(crate) body: Option<BodyDoc>,
     pub(crate) returns: Option<BodyDoc>,
+    pub(crate) unrecognized_return: Option<String>,
     pub(crate) fallible: bool,
     pub(crate) validated: bool,
     pub(crate) responses: Vec<ResponseDoc>,
@@ -433,6 +434,13 @@ impl OperationDoc {
             schema,
             required: true,
         });
+    }
+
+    /// The return type, or the part of it that carries the body, is one `#[routes]` does not
+    /// recognize, written as in the signature: a success response left without a body is a
+    /// warning.
+    pub fn unrecognized_return(&mut self, ty: &str) {
+        self.unrecognized_return = Some(ty.to_owned());
     }
 
     /// The handler returns `Result`, so it can fail with any problem response.

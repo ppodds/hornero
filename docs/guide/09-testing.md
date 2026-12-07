@@ -366,6 +366,7 @@ async fn requires_a_bearer_token() {
 | `get` / `post` / `put` / `patch` / `delete(path)` | 建立 request |
 | `request(method, path)` | 任意 method |
 | `with_header(name, value)` / `with_bearer(token)` | 之後每個 request 都帶上這個 header |
+| `with_cookies()` | 像瀏覽器一樣保存回應設定的 cookie，之後的 request 依 `Path` 等規則帶上；用 `cookie(name)` 讀取 |
 
 | `TestRequest` | |
 |---|---|
@@ -486,6 +487,109 @@ async fn service_rejects_blank_titles() {
     assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 ```
+
+guard 與 exception filter 也是普通的 struct，可以直接呼叫。它們需要的 `RouteContext` 平常由 hornero 從路由表建立，單元測試用 `RouteContext::new(method, path)` 自己建立，再視需要加上 `with_controller`、`with_handler` 與 `with_meta`。guard 需要的 request head 用 `Request::builder()` 建立：
+
+<!-- snippet: tests/testing_guide.rs#unit-enhancers -->
+```rust,ignore
+use hornero::axum::body::Body;
+use hornero::axum::http::{HeaderValue, Method, Request};
+
+#[tokio::test]
+async fn the_guard_wants_a_bearer_token() {
+    // The route hornero would pass, and a request head.
+    let route = RouteContext::new(Method::GET, "/todos").with_controller("TodoController");
+    let (mut parts, ()) = Request::builder()
+        .header("authorization", "Bearer token")
+        .body(())
+        .unwrap()
+        .into_parts();
+
+    let mut ctx = GuardContext {
+        route: &route,
+        parts: &mut parts,
+    };
+    assert!(AuthGuard.can_activate(&mut ctx).await.is_ok());
+
+    ctx.parts.headers.clear();
+    let err = AuthGuard.can_activate(&mut ctx).await.unwrap_err();
+    assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A domain error, and the filter that answers it.
+#[derive(Debug)]
+struct TodoNotFound(u64);
+
+impl std::fmt::Display for TodoNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "todo {} not found", self.0)
+    }
+}
+
+impl std::error::Error for TodoNotFound {}
+
+struct TodoNotFoundFilter;
+
+impl ExceptionFilter for TodoNotFoundFilter {
+    type Error = TodoNotFound;
+
+    async fn catch(&self, err: &TodoNotFound, _route: &RouteContext) -> HttpError {
+        HttpError::not_found(err.to_string())
+    }
+}
+
+#[tokio::test]
+async fn the_filter_answers_404() {
+    let route = RouteContext::new(Method::GET, "/todos/{id}");
+
+    let answer = TodoNotFoundFilter.catch(&TodoNotFound(7), &route).await;
+
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    assert_eq!(answer.message(), "todo 7 not found");
+}
+
+/// Names the handler in every successful response.
+struct HandledBy;
+
+impl Interceptor for HandledBy {
+    async fn intercept(
+        &self,
+        ctx: &RouteContext,
+        req: Request<Body>,
+        next: CallHandler,
+    ) -> Result<Response, HttpError> {
+        let mut response = next.handle(req).await?;
+        let name = HeaderValue::from_static(ctx.handler());
+        response.headers_mut().insert("x-handled-by", name);
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn the_interceptor_names_the_handler() {
+    let route = RouteContext::new(Method::GET, "/todos").with_handler("list");
+    // In place of the rest of the route: what the handler answers.
+    let handler = CallHandler::from_fn(|_req| async { Ok(StatusCode::OK.into_response()) });
+
+    let response = HandledBy
+        .intercept(&route, Request::default(), handler)
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["x-handled-by"], "list");
+
+    // Errors pass through untouched.
+    let failing = CallHandler::from_fn(|_req| async { Err(HttpError::not_found("no todo")) });
+    let err = HandledBy
+        .intercept(&route, Request::default(), failing)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), StatusCode::NOT_FOUND);
+}
+```
+
+interceptor 會呼叫 `next.handle(..)` 執行路由的其他部分。測試時用 `CallHandler::from_fn` 建立一個 `CallHandler`，由它的 closure 代替其他部分，回傳 handler 會給的 `Ok` 回應或 `Err`。
+
+讀路徑參數的 guard 仍然要用 `TestApp` 測，例如用 `Path::from_request_parts` 讀參數的 guard：axum 在路由比對時把參數放進 request extensions，用的是 axum 的私有型別，自己建立的 `Parts` 裡沒有這些參數。
 
 ## 其他建議
 

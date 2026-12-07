@@ -1,8 +1,10 @@
 use std::sync::Mutex;
 
 use hornero::axum::extract::Request;
-use hornero::axum::http::HeaderValue;
+use hornero::axum::http::header::{COOKIE, SET_COOKIE};
+use hornero::axum::http::{HeaderMap, HeaderName, HeaderValue};
 use hornero::axum::middleware::Next;
+use hornero::axum::response::AppendHeaders;
 use hornero::prelude::*;
 use hornero_testing::{MultipartForm, TestApp};
 use http::StatusCode;
@@ -353,4 +355,136 @@ async fn the_error_renderer_can_be_overridden() {
         response.header("content-type"),
         Some("application/problem+json")
     );
+}
+
+#[controller("/session")]
+struct SessionController;
+
+#[routes]
+impl SessionController {
+    #[post("/login")]
+    async fn login(&self) -> AppendHeaders<[(HeaderName, &'static str); 2]> {
+        AppendHeaders([
+            (SET_COOKIE, "session=abc; Path=/; HttpOnly"),
+            (SET_COOKIE, "theme=dark; Path=/"),
+        ])
+    }
+
+    #[post("/rotate")]
+    async fn rotate(&self) -> AppendHeaders<[(HeaderName, &'static str); 1]> {
+        AppendHeaders([(SET_COOKIE, "session=xyz; Path=/; Max-Age=3600")])
+    }
+
+    /// Expires one cookie with `Max-Age`, the other with a date in the past.
+    #[post("/logout")]
+    async fn logout(&self) -> AppendHeaders<[(HeaderName, &'static str); 2]> {
+        AppendHeaders([
+            (SET_COOKIE, "session=; Path=/; Max-Age=0"),
+            (
+                SET_COOKIE,
+                "theme=dark; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            ),
+        ])
+    }
+
+    /// One cookie for another path, one for this controller's: without `Path`, a cookie belongs
+    /// to the directory of the URL that set it, `/session`. And one for another site.
+    #[post("/scoped")]
+    async fn scoped(&self) -> AppendHeaders<[(HeaderName, &'static str); 3]> {
+        AppendHeaders([
+            (SET_COOKIE, "admin=1; Path=/admin"),
+            (SET_COOKIE, "local=1"),
+            (SET_COOKIE, "foreign=1; Path=/; Domain=example.com"),
+        ])
+    }
+
+    /// The `cookie` header the request carried.
+    #[get("/echo")]
+    async fn echo(&self, headers: HeaderMap) -> String {
+        echo_cookies(&headers)
+    }
+}
+
+#[controller("/elsewhere")]
+struct ElsewhereController;
+
+#[routes]
+impl ElsewhereController {
+    #[get("/echo")]
+    async fn echo(&self, headers: HeaderMap) -> String {
+        echo_cookies(&headers)
+    }
+}
+
+fn echo_cookies(headers: &HeaderMap) -> String {
+    headers
+        .get(COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[module(controllers = [SessionController, ElsewhereController])]
+struct SessionModule;
+
+#[tokio::test]
+async fn a_client_with_cookies_keeps_what_responses_set() {
+    let app = TestApp::new(SessionModule).build().await.unwrap();
+    let client = app.client().with_cookies();
+    assert_eq!(client.get("/session/echo").await.text(), "");
+
+    client.post("/session/login").await;
+    assert_eq!(
+        client.get("/session/echo").await.text(),
+        "session=abc; theme=dark"
+    );
+
+    // Clones share the cookies; a new value replaces the old one in place.
+    client.clone().post("/session/rotate").await;
+    assert_eq!(client.cookie("session").as_deref(), Some("xyz"));
+    assert_eq!(
+        client.get("/session/echo").await.text(),
+        "session=xyz; theme=dark"
+    );
+
+    // A `cookie` header set on the request comes first.
+    let echoed = client
+        .get("/session/echo")
+        .header("cookie", "lang=en")
+        .await
+        .text();
+    assert_eq!(echoed, "lang=en; session=xyz; theme=dark");
+
+    client.post("/session/logout").await;
+    assert_eq!(client.cookie("session"), None);
+    assert_eq!(client.cookie("theme"), None);
+    assert_eq!(client.get("/session/echo").await.text(), "");
+}
+
+#[tokio::test]
+async fn cookies_go_only_where_their_path_says() {
+    let app = TestApp::new(SessionModule).build().await.unwrap();
+    let client = app.client().with_cookies();
+    client.post("/session/login").await;
+    client.post("/session/scoped").await;
+    assert_eq!(
+        client.get("/session/echo").await.text(),
+        "session=abc; theme=dark; local=1"
+    );
+    assert_eq!(
+        client.get("/elsewhere/echo").await.text(),
+        "session=abc; theme=dark"
+    );
+    // Kept all the same, for the paths they name; another site's cookie is refused.
+    assert_eq!(client.cookie("admin").as_deref(), Some("1"));
+    assert_eq!(client.cookie("foreign"), None);
+}
+
+#[tokio::test]
+async fn a_plain_client_keeps_no_cookies() {
+    let app = TestApp::new(SessionModule).build().await.unwrap();
+    let client = app.client();
+    client.post("/session/login").await;
+    assert_eq!(client.get("/session/echo").await.text(), "");
+    assert_eq!(client.cookie("session"), None);
 }
