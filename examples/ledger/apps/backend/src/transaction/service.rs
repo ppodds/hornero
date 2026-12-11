@@ -19,7 +19,6 @@ use crate::access::{Membership, member_ids};
 use crate::auth::dto::People;
 use crate::balance::BalanceService;
 use crate::category::service::CategoryService;
-use crate::common::FieldError;
 use crate::entity::{SplitMethod, share, transaction};
 
 const NOT_A_MEMBER: &str = "is not a member of this group";

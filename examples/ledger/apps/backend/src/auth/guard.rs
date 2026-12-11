@@ -1,36 +1,40 @@
 use hornero::RouteInfo;
 use hornero::axum::extract::FromRequestParts;
-use hornero::openapi::{ApiSecurity, SecurityScheme};
+use hornero::openapi::{ApiErrors, ApiSecurity, SecurityScheme};
 use hornero::prelude::*;
 use tower_sessions::Session;
 
+use super::Public;
+use super::dto::User;
 use super::error::AuthError;
 use super::service::AuthService;
-use super::{CurrentUser, Public};
 
 /// Requires a session on every route but those marked `#[meta(Public)]`: registered with
-/// `AppGuard`, so a new route is protected without anyone remembering to.
+/// `AppGuard`, so a new route is protected without anyone remembering to. Handlers take the
+/// user it proves as [`CurrentUser`](super::CurrentUser).
 #[derive(Injectable)]
 pub struct SessionGuard {
     auth: Arc<AuthService>,
 }
 
-impl Guard for SessionGuard {
-    async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
-        if ctx.route.meta::<Public>().is_some() {
-            return Ok(());
-        }
-        // tower-sessions' own extractor: the `Sessions` middleware ran before every guard.
+impl ProofGuard for SessionGuard {
+    type Proof = User;
+
+    /// Public routes do not run it, so their documents show neither the lock nor the 401.
+    fn applies(route: &RouteContext) -> bool {
+        route.meta::<Public>().is_none()
+    }
+
+    async fn check(&self, ctx: &mut GuardContext<'_>) -> Result<User, HttpError> {
+        // tower-sessions' own extractor: its layer runs around every route.
         let session = Session::from_request_parts(ctx.parts, &())
             .await
             .map_err(|(status, message)| HttpError::new(status, message))?;
-        let user = self
+        Ok(self
             .auth
             .authenticate(&session)
             .await?
-            .ok_or(AuthError::Unauthenticated)?;
-        ctx.parts.extensions.insert(CurrentUser(user));
-        Ok(())
+            .ok_or(AuthError::Unauthenticated)?)
     }
 }
 
@@ -45,8 +49,10 @@ impl ApiSecurity for SessionGuard {
                 .description("Set by `POST /api/auth/login` and `POST /api/auth/register`"),
         )
     }
+}
 
-    fn required(route: &RouteInfo) -> bool {
-        route.meta::<Public>().is_none()
+impl ApiErrors for SessionGuard {
+    fn responses(_: &RouteInfo) -> Vec<(u16, &'static str)> {
+        vec![(401, "Not logged in, or the session has expired")]
     }
 }

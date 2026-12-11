@@ -67,6 +67,10 @@ pub enum ViaAxum {}
 #[doc(hidden)]
 pub enum ViaExtractor {}
 
+/// A parameter a guard proves: [`Guarded`](crate::Guarded).
+#[doc(hidden)]
+pub enum ViaGuard {}
+
 /// A last parameter that consumes the body.
 #[doc(hidden)]
 pub enum ViaBody {}

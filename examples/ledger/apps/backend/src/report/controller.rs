@@ -5,7 +5,7 @@ use super::dto::{
     CategoryReportQuery, CategoryTotal, MonthTotal, MonthlyQuery, ReportRange, Summary,
 };
 use super::service::ReportService;
-use crate::access::GroupGuard;
+use crate::access::{GroupGuard, GroupMember};
 
 /// `/groups/{group_id}/reports`: read-only resources computed from the group's transactions.
 #[controller("/groups/{group_id}/reports")]
@@ -21,11 +21,13 @@ impl ReportController {
     #[get("/summary")]
     async fn summary(
         &self,
-        Path(group_id): Path<i32>,
+        me: GroupMember,
         Valid(Query(range)): Valid<Query<ReportRange>>,
     ) -> Result<Json<Summary>, HttpError> {
         Ok(Json(
-            self.reports.summary(group_id, range.from, range.to).await?,
+            self.reports
+                .summary(me.group_id, range.from, range.to)
+                .await?,
         ))
     }
 
@@ -36,12 +38,12 @@ impl ReportController {
     #[get("/by-category")]
     async fn by_category(
         &self,
-        Path(group_id): Path<i32>,
+        me: GroupMember,
         Valid(Query(query)): Valid<Query<CategoryReportQuery>>,
     ) -> Result<Json<Vec<CategoryTotal>>, HttpError> {
         let totals = self
             .reports
-            .by_category(group_id, query.from, query.to, query.kind)
+            .by_category(me.group_id, query.from, query.to, query.kind)
             .await?;
         Ok(Json(totals))
     }
@@ -52,11 +54,13 @@ impl ReportController {
     #[get("/monthly")]
     async fn monthly(
         &self,
-        Path(group_id): Path<i32>,
+        me: GroupMember,
         Valid(Query(query)): Valid<Query<MonthlyQuery>>,
     ) -> Result<Json<Vec<MonthTotal>>, HttpError> {
         Ok(Json(
-            self.reports.monthly(group_id, query.from, query.to).await?,
+            self.reports
+                .monthly(me.group_id, query.from, query.to)
+                .await?,
         ))
     }
 }

@@ -7,27 +7,23 @@
 //! the group module needs categories, so neither could import the other for it.
 
 use std::collections::BTreeSet;
-use std::fmt;
 
 use hornero::RouteInfo;
 use hornero::axum::extract::{FromRequestParts, Path};
-use hornero::axum::http::request::Parts;
-use hornero::openapi::ApiErrors;
+use hornero::openapi::{ApiErrors, ApiParams, IntoParams};
 use hornero::prelude::*;
 use hornero_sea_orm::Db;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
 use serde::Deserialize;
 
-use crate::auth::CurrentUser;
 use crate::auth::dto::User;
-use crate::auth::error::AuthError;
+use crate::auth::guard::SessionGuard;
 use crate::entity::{Role, member};
 
 /// Route metadata: `#[meta(OwnerOnly)]` routes refuse members who are not the owner.
 pub struct OwnerOnly;
 
-/// The caller's membership of the group in the path. Taking it as a handler argument is proof
-/// the caller is a member: only [`GroupGuard`] puts one in the request.
+/// The caller's membership of the group in the path, which [`GroupGuard`] proves.
 #[derive(Clone, Debug)]
 pub struct Membership {
     pub group_id: i32,
@@ -45,43 +41,22 @@ impl Membership {
     }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for Membership {
-    type Rejection = HttpError;
+/// The caller's membership, as a handler takes it: a handler taking it runs only on routes that
+/// run [`GroupGuard`], which the bootstrap checks.
+pub type GroupMember = Guarded<GroupGuard>;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, HttpError> {
-        parts
-            .extensions
-            .get::<Membership>()
-            .cloned()
-            .ok_or_else(|| HttpError::internal("the route does not run GroupGuard"))
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error, ErrorStatus)]
 pub enum AccessError {
     /// No such group, or the caller is not a member: the same answer for both.
+    #[error("group {0} not found")]
+    #[status(404)]
     GroupNotFound(i32),
+    #[error("only the group's owner may do this")]
+    #[status(403)]
     NotOwner,
-    Storage(DbErr),
-}
-
-impl fmt::Display for AccessError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AccessError::GroupNotFound(id) => write!(f, "group {id} not found"),
-            AccessError::NotOwner => f.write_str("only the group's owner may do this"),
-            AccessError::Storage(_) => f.write_str("membership storage failed"),
-        }
-    }
-}
-
-impl std::error::Error for AccessError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            AccessError::Storage(err) => Some(err),
-            _ => None,
-        }
-    }
+    #[error("membership storage failed")]
+    #[status(500)]
+    Storage(#[from] DbErr),
 }
 
 /// The ids of the group's current members. Takes the connection, so writes can check
@@ -100,8 +75,11 @@ pub async fn member_ids(
     Ok(ids.into_iter().collect())
 }
 
-#[derive(Deserialize)]
-struct GroupPath {
+/// The group a route is about.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
+pub struct GroupPath {
+    /// The group's id.
     group_id: i32,
 }
 
@@ -113,17 +91,18 @@ pub struct GroupGuard {
     db: Arc<Db>,
 }
 
-impl Guard for GroupGuard {
-    async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
+impl ProofGuard for GroupGuard {
+    type Proof = Membership;
+
+    /// It checks the session's user: the session guard runs first, as a global guard.
+    fn requires(guards: &mut RequiredGuards) {
+        guards.proof::<SessionGuard>();
+    }
+
+    async fn check(&self, ctx: &mut GuardContext<'_>) -> Result<Membership, HttpError> {
         let Path(GroupPath { group_id }) =
             Path::<GroupPath>::from_request_parts(ctx.parts, &()).await?;
-        // The session guard ran first: it is global.
-        let user = ctx
-            .parts
-            .extensions
-            .get::<CurrentUser>()
-            .cloned()
-            .ok_or(AuthError::Unauthenticated)?;
+        let user = ctx.proof::<SessionGuard>()?.clone();
         let membership = member::Entity::find_by_id((group_id, user.id))
             .one(self.db.conn())
             .await
@@ -132,39 +111,22 @@ impl Guard for GroupGuard {
         if ctx.route.meta::<OwnerOnly>().is_some() && membership.role != Role::Owner {
             return Err(AccessError::NotOwner.into());
         }
-        ctx.parts.extensions.insert(Membership {
+        Ok(Membership {
             group_id,
-            user: user.0,
+            user,
             role: membership.role,
-        });
-        Ok(())
+        })
     }
 }
 
-/// Maps `AccessError` for every route. Registered with `AppFilter`: guards raise it, before any
-/// controller's filters could.
-#[derive(Injectable)]
-pub struct AccessErrorFilter;
-
-impl ExceptionFilter for AccessErrorFilter {
-    type Error = AccessError;
-
-    async fn catch(&self, err: &AccessError, _: &RouteContext) -> HttpError {
-        match err {
-            AccessError::GroupNotFound(_) => HttpError::not_found(err.to_string()),
-            AccessError::NotOwner => HttpError::forbidden(err.to_string()),
-            AccessError::Storage(_) => HttpError::internal("internal server error"),
-        }
-    }
+impl ApiParams for GroupGuard {
+    type Params = GroupPath;
 }
 
 /// Every route in a group documents its 404, and the owner-only ones their 403.
-impl ApiErrors for AccessErrorFilter {
+impl ApiErrors for GroupGuard {
     fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
-        let mut responses = Vec::new();
-        if route.path().contains("{group_id}") {
-            responses.push((404, "No such group, or you are not a member of it"));
-        }
+        let mut responses = vec![(404, "No such group, or you are not a member of it")];
         if route.meta::<OwnerOnly>().is_some() {
             responses.push((403, "Only the group's owner may do this"));
         }
@@ -172,32 +134,27 @@ impl ApiErrors for AccessErrorFilter {
     }
 }
 
+/// `GroupGuard` raises `AccessError` on the routes of every feature module, so its filter is
+/// global rather than registered by each of them.
 #[module(
-    providers = [GroupGuard, AccessErrorFilter, AppFilter<AccessErrorFilter>],
+    providers = [GroupGuard, AppFilter<StatusFilter<AccessError>>],
     exports = [GroupGuard],
 )]
 pub struct AccessModule;
 
 #[cfg(test)]
 mod tests {
-    use hornero::axum::http::{Method, StatusCode};
+    use hornero::axum::http::StatusCode;
 
     use super::*;
 
-    /// What the filter answers `err` with, on any route.
-    async fn answer(err: &AccessError) -> HttpError {
-        AccessErrorFilter
-            .catch(err, &RouteContext::new(Method::GET, "/"))
-            .await
-    }
-
-    #[tokio::test]
-    async fn non_members_are_told_the_group_does_not_exist() {
-        let missing = answer(&AccessError::GroupNotFound(7)).await;
+    #[test]
+    fn non_members_are_told_the_group_does_not_exist() {
+        let missing = AccessError::GroupNotFound(7).answer();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(missing.message(), "group 7 not found");
         assert_eq!(
-            answer(&AccessError::NotOwner).await.status(),
+            AccessError::NotOwner.answer().status(),
             StatusCode::FORBIDDEN
         );
     }

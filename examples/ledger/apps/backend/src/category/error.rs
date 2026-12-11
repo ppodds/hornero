@@ -1,50 +1,24 @@
-use std::fmt;
-
-use hornero::RouteInfo;
-use hornero::openapi::ApiErrors;
 use hornero::prelude::*;
 use sea_orm::{DbErr, SqlErr};
 
 /// What can go wrong with categories. The service raises it without knowing about HTTP.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error, ErrorStatus)]
 pub enum CategoryError {
+    #[error("category {0} not found")]
+    #[status(404, description = "No such category in the group")]
     NotFound(i32),
     /// Another category of the same kind has this name.
+    #[error("a category of this kind is already named \"{0}\"")]
+    #[status(409, description = "A category of this kind already has this name")]
     Duplicate(String),
     /// Transactions are still filed under it.
+    #[error("category {0} still has transactions; move or delete them first")]
+    #[status(409, description = "Transactions are still filed under the category")]
     InUse(i32),
-    Storage(DbErr),
-}
-
-impl fmt::Display for CategoryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CategoryError::NotFound(id) => write!(f, "category {id} not found"),
-            CategoryError::Duplicate(name) => {
-                write!(f, "a category of this kind is already named \"{name}\"")
-            }
-            CategoryError::InUse(id) => write!(
-                f,
-                "category {id} still has transactions; move or delete them first"
-            ),
-            CategoryError::Storage(_) => f.write_str("category storage failed"),
-        }
-    }
-}
-
-impl std::error::Error for CategoryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            CategoryError::Storage(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<DbErr> for CategoryError {
-    fn from(err: DbErr) -> Self {
-        CategoryError::Storage(err)
-    }
+    /// Storage failures stay opaque 500s, logged with their cause.
+    #[error("category storage failed")]
+    #[status(500)]
+    Storage(#[from] DbErr),
 }
 
 impl CategoryError {
@@ -66,41 +40,8 @@ impl CategoryError {
     }
 }
 
-/// Maps `CategoryError` to a status. Storage failures stay opaque 500s, logged with their cause.
-#[derive(Injectable)]
-pub struct CategoryErrorFilter;
-
-impl ExceptionFilter for CategoryErrorFilter {
-    type Error = CategoryError;
-
-    async fn catch(&self, err: &CategoryError, _: &RouteContext) -> HttpError {
-        match err {
-            CategoryError::NotFound(_) => HttpError::not_found(err.to_string()),
-            CategoryError::Duplicate(_) | CategoryError::InUse(_) => {
-                HttpError::conflict(err.to_string())
-            }
-            CategoryError::Storage(_) => HttpError::internal("internal server error"),
-        }
-    }
-}
-
-/// The 404 of the routes that look a category up by id. It replaces the group guard's 404 on
-/// those routes, so it covers both. The 409s differ per route, so the handlers describe them.
-impl ApiErrors for CategoryErrorFilter {
-    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
-        if !route.path().ends_with("/{id}") {
-            return Vec::new();
-        }
-        vec![(
-            404,
-            "No such category in the group, or no such group for you",
-        )]
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use hornero::axum::http::Method;
     use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
     use super::*;
@@ -131,22 +72,6 @@ mod tests {
 
     async fn failure(db: &DatabaseConnection, sql: &str) -> DbErr {
         db.execute_unprepared(sql).await.unwrap_err()
-    }
-
-    #[tokio::test]
-    async fn errors_map_to_their_statuses() {
-        let route = RouteContext::new(Method::GET, "/");
-        for (err, status) in [
-            (CategoryError::NotFound(1), StatusCode::NOT_FOUND),
-            (
-                CategoryError::Duplicate("Food".into()),
-                StatusCode::CONFLICT,
-            ),
-            (CategoryError::InUse(1), StatusCode::CONFLICT),
-        ] {
-            let answer = CategoryErrorFilter.catch(&err, &route).await;
-            assert_eq!(answer.status(), status, "{err:?}");
-        }
     }
 
     #[tokio::test]

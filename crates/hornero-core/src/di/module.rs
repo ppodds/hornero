@@ -14,7 +14,9 @@ use super::key::Key;
 use super::provider::{FactoryFn, ProviderDef};
 use crate::util::short_type_name;
 use crate::web::controller::{Controller, ControllerDef, ControllerEntry};
-use crate::web::enhancer::{AppFilter, AppGuard, AppInterceptor, AppMiddleware, EnhancerRef};
+use crate::web::enhancer::{
+    AppFilter, AppGuard, AppInterceptor, AppLayer, AppMiddleware, EnhancerRef, LayerProvider,
+};
 use crate::web::filter::ExceptionFilter;
 use crate::web::guard::Guard;
 use crate::web::interceptor::Interceptor;
@@ -187,6 +189,12 @@ impl<M: Middleware + Injectable> Provide for AppMiddleware<M> {
     }
 }
 
+impl<P: LayerProvider + Injectable> Provide for AppLayer<P> {
+    fn register(m: &mut ModuleDef) {
+        m.app_enhancers.push(EnhancerRef::layer::<P>());
+    }
+}
+
 impl ModuleDef {
     /// Makes this module's exports visible to every module without importing it.
     pub fn global(&mut self) -> &mut Self {
@@ -201,8 +209,8 @@ impl ModuleDef {
     }
 
     /// Registers `T` as a class provider (`Qualified<T, Q>` registers `T` under the qualifier
-    /// `Q`), or, for `AppGuard<G>`, `AppInterceptor<I>`, `AppFilter<F>` and `AppMiddleware<M>`,
-    /// registers a global enhancer resolved in this module.
+    /// `Q`), or, for `AppGuard<G>`, `AppInterceptor<I>`, `AppFilter<F>`, `AppMiddleware<M>` and
+    /// `AppLayer<P>`, registers a global enhancer resolved in this module.
     pub fn provide<T: Provide>(&mut self) -> &mut Self {
         T::register(self);
         self

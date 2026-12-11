@@ -1,5 +1,3 @@
-use std::fmt;
-
 use hornero::prelude::*;
 use sea_orm::DbErr;
 
@@ -7,125 +5,47 @@ use crate::common::MAX_MEMBERS;
 
 /// What can go wrong with groups, members and invites. Not being a member is the access
 /// module's 404; these are the errors of members.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error, ErrorStatus)]
 pub enum GroupError {
     /// Deleting a group whose books are not settled.
+    #[error("settle up first: some members still owe or are owed money")]
+    #[status(409, description = "Some members still owe or are owed money")]
     Unsettled,
     /// Removing a member, or leaving, with money still owed either way.
+    #[error("this member still owes or is owed money; settle up first")]
+    #[status(409, description = "The member still owes or is owed money")]
     MemberUnsettled,
+    #[error("the owner cannot leave the group; delete the group instead")]
+    #[status(409, description = "The owner cannot leave the group")]
     OwnerCannotLeave,
     /// Only the owner removes other members.
+    #[error("only the group's owner may remove other members")]
+    #[status(403, description = "Only the owner may remove other members")]
     NotOwner,
+    #[error("user {0} is not a member of this group")]
+    #[status(404, description = "No such member in the group")]
     MemberNotFound(i32),
+    #[error("invite {0} not found")]
+    #[status(404, description = "No such invite in the group")]
     InviteNotFound(i32),
     /// Only its creator or the owner revokes an invite.
+    #[error("only whoever made the invite, or the group's owner, may revoke it")]
+    #[status(
+        403,
+        description = "Only the invite's creator or the owner may revoke it"
+    )]
     NotInviteCreator,
     /// No such code, revoked or expired: the same answer for all three.
+    #[error("this invite is invalid or has expired")]
+    #[status(404, description = "The invite is invalid, revoked or expired")]
     InvalidInvite,
+    #[error("you are already a member of this group")]
+    #[status(409, description = "The caller is a member already")]
     AlreadyMember,
+    #[error("the group is full: a group has at most {MAX_MEMBERS} members")]
+    #[status(409, description = "The group is full")]
     GroupFull,
-    Storage(DbErr),
-}
-
-impl fmt::Display for GroupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GroupError::Unsettled => {
-                f.write_str("settle up first: some members still owe or are owed money")
-            }
-            GroupError::MemberUnsettled => {
-                f.write_str("this member still owes or is owed money; settle up first")
-            }
-            GroupError::OwnerCannotLeave => {
-                f.write_str("the owner cannot leave the group; delete the group instead")
-            }
-            GroupError::NotOwner => f.write_str("only the group's owner may remove other members"),
-            GroupError::MemberNotFound(id) => write!(f, "user {id} is not a member of this group"),
-            GroupError::InviteNotFound(id) => write!(f, "invite {id} not found"),
-            GroupError::NotInviteCreator => {
-                f.write_str("only whoever made the invite, or the group's owner, may revoke it")
-            }
-            GroupError::InvalidInvite => f.write_str("this invite is invalid or has expired"),
-            GroupError::AlreadyMember => f.write_str("you are already a member of this group"),
-            GroupError::GroupFull => {
-                write!(
-                    f,
-                    "the group is full: a group has at most {MAX_MEMBERS} members"
-                )
-            }
-            GroupError::Storage(_) => f.write_str("group storage failed"),
-        }
-    }
-}
-
-impl std::error::Error for GroupError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            GroupError::Storage(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<DbErr> for GroupError {
-    fn from(err: DbErr) -> Self {
-        GroupError::Storage(err)
-    }
-}
-
-/// Maps `GroupError` to a status. The routes document their own: each raises a few of these.
-#[derive(Injectable)]
-pub struct GroupErrorFilter;
-
-impl ExceptionFilter for GroupErrorFilter {
-    type Error = GroupError;
-
-    async fn catch(&self, err: &GroupError, _: &RouteContext) -> HttpError {
-        match err {
-            GroupError::NotOwner | GroupError::NotInviteCreator => {
-                HttpError::forbidden(err.to_string())
-            }
-            GroupError::MemberNotFound(_)
-            | GroupError::InviteNotFound(_)
-            | GroupError::InvalidInvite => HttpError::not_found(err.to_string()),
-            GroupError::Unsettled
-            | GroupError::MemberUnsettled
-            | GroupError::OwnerCannotLeave
-            | GroupError::AlreadyMember
-            | GroupError::GroupFull => HttpError::conflict(err.to_string()),
-            GroupError::Storage(_) => HttpError::internal("internal server error"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use hornero::axum::http::{Method, StatusCode};
-
-    use super::*;
-
-    /// What the filter answers `err` with, on any route.
-    async fn answer(err: &GroupError) -> HttpError {
-        GroupErrorFilter
-            .catch(err, &RouteContext::new(Method::GET, "/"))
-            .await
-    }
-
-    #[tokio::test]
-    async fn errors_map_to_their_statuses() {
-        for (err, status) in [
-            (GroupError::Unsettled, StatusCode::CONFLICT),
-            (GroupError::MemberUnsettled, StatusCode::CONFLICT),
-            (GroupError::OwnerCannotLeave, StatusCode::CONFLICT),
-            (GroupError::AlreadyMember, StatusCode::CONFLICT),
-            (GroupError::GroupFull, StatusCode::CONFLICT),
-            (GroupError::NotOwner, StatusCode::FORBIDDEN),
-            (GroupError::NotInviteCreator, StatusCode::FORBIDDEN),
-            (GroupError::MemberNotFound(3), StatusCode::NOT_FOUND),
-            (GroupError::InviteNotFound(3), StatusCode::NOT_FOUND),
-            (GroupError::InvalidInvite, StatusCode::NOT_FOUND),
-        ] {
-            assert_eq!(answer(&err).await.status(), status, "{err:?}");
-        }
-    }
+    #[error("group storage failed")]
+    #[status(500)]
+    Storage(#[from] DbErr),
 }

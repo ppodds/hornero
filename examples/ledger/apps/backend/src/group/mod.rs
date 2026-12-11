@@ -9,6 +9,7 @@ pub mod service;
 use hornero::prelude::*;
 
 use self::controller::{GroupController, InvitationController, InviteController, MemberController};
+use self::error::GroupError;
 use self::invite::InviteService;
 use self::service::GroupService;
 use crate::access::AccessModule;
@@ -18,7 +19,7 @@ use crate::category::CategoryModule;
 #[module(
     imports = [AccessModule, CategoryModule, BalanceModule],
     controllers = [GroupController, MemberController, InviteController, InvitationController],
-    providers = [GroupService, InviteService],
+    providers = [GroupService, InviteService, AppFilter<StatusFilter<GroupError>>],
     exports = [GroupService],
 )]
 pub struct GroupModule;

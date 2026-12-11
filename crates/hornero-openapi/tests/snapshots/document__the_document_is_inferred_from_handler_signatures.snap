@@ -97,7 +97,7 @@ expression: "document(&routes, &config()).to_pretty_json().unwrap()"
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
+                  "$ref": "#/components/schemas/ValidationProblem"
                 }
               }
             }
@@ -273,6 +273,24 @@ expression: "document(&routes, &config()).to_pretty_json().unwrap()"
           }
         }
       },
+      "FieldError": {
+        "type": "object",
+        "description": "A field a request fails on.",
+        "required": [
+          "path",
+          "message"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Where the field is, with dots and indices (`split.shares[1].amount`); empty for the input as a whole."
+          },
+          "message": {
+            "type": "string",
+            "description": "What is wrong with it."
+          }
+        }
+      },
       "Label": {
         "type": "object",
         "required": [
@@ -312,7 +330,7 @@ expression: "document(&routes, &config()).to_pretty_json().unwrap()"
             "description": "What went wrong in this occurrence."
           },
           "errors": {
-            "description": "Details, if any; for a validation failure, a list of `{ path, message }` objects."
+            "description": "Details, if any; for a validation failure, a list of `FieldError`s."
           }
         }
       },
@@ -343,6 +361,43 @@ expression: "document(&routes, &config()).to_pretty_json().unwrap()"
             "items": {
               "$ref": "#/components/schemas/Label"
             }
+          }
+        }
+      },
+      "ValidationProblem": {
+        "type": "object",
+        "description": "A problem details object for a request that failed validation, listing every field at fault.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "errors"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "A URI identifying the problem type; `about:blank` when the status code says it all."
+          },
+          "title": {
+            "type": "string",
+            "description": "The status code's reason phrase."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The HTTP status code."
+          },
+          "detail": {
+            "type": "string",
+            "description": "What went wrong in this occurrence."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            },
+            "description": "What is wrong with each field."
           }
         }
       }

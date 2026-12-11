@@ -298,6 +298,108 @@ assert_eq!(res.json::<serde_json::Value>()["detail"], "internal server error"); 
 
 **filter 放在哪裡**：只有一個 controller 會遇到的錯誤，放在 controller（`#[controller]` 下方的 `#[filters(..)]`）。跨模組共用的 domain error（例如驗證身分失敗的 `AuthError`），註冊成全域 filter：`Hornero::filter::<F>()`，或模組 `providers` 裡的 `AppFilter<F>`（Nest 的 `APP_FILTER`）。每個 filter 只處理自己的型別，所以註冊順序只在同一個型別有多個 filter 時才有影響：較具體的（handler、controller）先處理。
 
+## `ErrorStatus`：狀態碼寫在錯誤型別上
+
+大多數 filter 只是一個 `match`：每個 variant 對應一個狀態碼，訊息是錯誤的 `Display`，儲存失敗是不透露細節的 500。`#[derive(ErrorStatus)]` 讓錯誤型別自己宣告這些，`StatusFilter<E>` 是照著宣告轉換的 filter：
+
+```rust
+use hornero::openapi::{OpenApiConfig, document};
+use hornero::prelude::*;
+
+#[derive(Debug, thiserror::Error, ErrorStatus)]
+enum TodoError {
+    #[error("todo {0} not found")]
+    #[status(404, description = "No such todo")]
+    NotFound(u64),
+    #[error("duplicate todo `{0}`")]
+    #[status(409, description = "A todo with this title exists")]
+    Duplicate(String),
+    #[error("todo storage failed")]
+    #[status(500)]
+    Storage(#[from] std::io::Error),
+}
+
+#[controller("/todos")]
+struct TodoController;
+
+#[routes]
+impl TodoController {
+    #[get("/{id}")]
+    #[raises(TodoError::NotFound)]
+    async fn find(&self, Path(id): Path<u64>) -> Result<String, HttpError> {
+        Err(TodoError::NotFound(id))?
+    }
+
+    #[get("/export")]
+    async fn export(&self) -> Result<String, HttpError> {
+        Err(TodoError::Storage(std::io::Error::other("disk full")))?
+    }
+}
+
+#[module(controllers = [TodoController], providers = [AppFilter<StatusFilter<TodoError>>])]
+struct AppModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let app = hornero_testing::TestApp::new(AppModule).build().await.unwrap();
+let client = app.client();
+let res = client.get("/todos/7").await;
+assert_eq!(res.status(), StatusCode::NOT_FOUND);
+assert_eq!(res.json::<serde_json::Value>()["detail"], "todo 7 not found");
+let res = client.get("/todos/export").await;
+assert_eq!(res.json::<serde_json::Value>()["detail"], "internal server error");
+
+// #[raises] 讓文件列出這條路由會回的狀態碼，說明來自 #[status]
+let routes = Hornero::new(AppModule).routes().unwrap();
+let doc = serde_json::to_value(document(&routes, &OpenApiConfig::new("Todos", "1.0"))).unwrap();
+assert_eq!(doc["paths"]["/todos/{id}"]["get"]["responses"]["404"]["description"], "No such todo");
+# }
+```
+
+- **`#[status(code)]`** 每個 variant 都要寫，少寫是編譯錯誤；struct 寫在型別上。4xx 的訊息是錯誤的 `Display`，5xx 一律是 `internal server error`，原始錯誤保留為 source 並寫進 log。
+- **`description = ".."`** 是文件裡這個狀態碼的說明，給 `#[raises]` 用。
+- **`details`**：variant 只有一個欄位時，把它當成 `with_details` 的值，例如欄位錯誤的清單（見下一節）。422 的欄位必須是 `Vec<FieldError>`，文件因此能把它記成 `ValidationProblem`；5xx 不接受 `details`，因為 5xx 不送出錯誤的任何內容。
+- **註冊**：`AppFilter<StatusFilter<E>>` 放在定義錯誤的模組的 `providers`，或在 controller 用 `#[filters(StatusFilter<E>)]`。
+- **`#[raises(E::Variant, ..)]`** 寫在 handler 或 controller 上，列出這條路由會回的錯誤；`#[raises(E)]` 是 `E` 的每一個 4xx。variant 寫錯是編譯錯誤；路由上沒有 filter 轉換 `E` 時，文件會產生 warning，因為它實際上會回 500。
+
+需要依 route 或 request 決定狀態碼的錯誤，仍然自己寫 `ExceptionFilter`。
+
+### 欄位錯誤：`FieldError`
+
+驗證失敗的 422 在 `errors` 列出每個欄位的錯誤，每一筆是 `FieldError`：`path` 是欄位的位置（`split.participants[1].value`，整個輸入是空字串），`message` 是原因。hornero-validation 的 `Valid<E>` 產生的就是這個形狀。
+
+service 也會找到欄位錯誤，例如付款人不是群組成員：`garde` 的規則看不到資料庫。用同一個型別回報，client 就能用同一段程式把兩種錯誤顯示在欄位旁邊：
+
+```rust
+use hornero::prelude::*;
+
+let errors = vec![
+    FieldError::new("payer_id", "is not a member of this group"),
+    // `within` 把巢狀型別回報的錯誤放到它的欄位底下
+    FieldError::new("participants[0].value", "must be positive").within("split"),
+];
+assert_eq!(errors[1].path(), "split.participants[0].value");
+
+let err = HttpError::validation(errors);
+assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+assert_eq!(err.message(), "validation failed");
+assert_eq!(err.details().unwrap()[0]["path"], "payer_id");
+```
+
+錯誤型別裡帶著它們時，用 `#[status(422, details)]`：
+
+<!-- ignore: 片段，接在上面的 ErrorStatus 範例之後 -->
+```rust,ignore
+#[derive(Debug, thiserror::Error, ErrorStatus)]
+enum TransactionError {
+    #[error("validation failed")]
+    #[status(422, description = "A member or category is not in the group", details)]
+    Invalid(Vec<FieldError>),
+}
+```
+
+OpenAPI 文件把 422 的 body 記成 `ValidationProblem`，`errors` 是 `FieldError` 的陣列，見 [OpenAPI](16-openapi.md)。
+
 > **為什麼不寫 `impl From<TodoError> for HttpError`？** `HttpError` 有 `impl<E: std::error::Error> From<E>`（`?` 能用在任何錯誤上就是靠它），所以替實作了 `Error` 的型別再寫 `From` 會衝突（E0119）。轉換交給 filter 就不需要它。
 
 ## 統一錯誤格式
@@ -504,7 +606,7 @@ handler 需要同時用 `?` 處理 domain error 與其他錯誤時，這種做�
 2. 拋出的 domain error 離開 handler、extractor 或 interceptor 時，由處理它型別的 filter 轉換，所以外層 interceptor 看到的已經是 client 會收到的狀態碼；guard 的錯誤在渲染前轉換。見 [Request pipeline](05-request-pipeline.md#exception-filter)。
 3. 錯誤渲染一次：renderer，或預設的 problem+json。hornero 加上錯誤攜帶的 header（401 預設有 `WWW-Authenticate: Bearer`），並把錯誤附在回應的 extensions 上。
 4. 回應往外經過模組與全域的 middleware、tower layer。middleware 用 `HttpError::in_response(&response)` 讀得到錯誤。
-5. 在 hornero router 的最外層（所有全域 layer 之外），最終回應仍是 5xx 的錯誤寫進 log（包括 handler panic）。每個錯誤最多記錄一次。
+5. 在 hornero router 的最外層（所有全域 layer 之外），tower layer 與 mount 的 axum router 回的空白錯誤（沒有 body 的 4xx、5xx，例如 `TimeoutLayer` 的 408）交給 renderer 重新渲染，保留 layer 設定的 header；controller handler 自己回傳的空白錯誤不受影響。最終回應仍是 5xx 的錯誤寫進 log（包括 handler panic）。每個錯誤最多記錄一次。
 
 以下錯誤不屬於任何路由。它們也由 renderer 渲染，`route` 是 `None`：
 

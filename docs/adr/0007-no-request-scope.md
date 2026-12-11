@@ -1,6 +1,6 @@
 # ADR-0007：移除 request scope，request 資料走 extractor
 
-- 狀態：已採納，取代 [ADR-0002](0002-scope-bubbling.md)；exception filter 與 interceptor 收到錯誤的方式由 [ADR-0008](0008-route-pipeline.md) 修改
+- 狀態：已採納，取代 [ADR-0002](0002-scope-bubbling.md)；exception filter 與 interceptor 收到錯誤的方式由 [ADR-0008](0008-route-pipeline.md) 修改；guard 與 proof 的配對由 [ADR-0010](0010-guard-scope-and-proof.md) 驗證
 - 日期：2026-11-06
 
 ## 背景
@@ -35,5 +35,5 @@ axum 的 extractor 正是為這件事設計的，而且 hornero 的設計原則�
 - **`Extracted<E>` 不是 axum extractor。** 依賴要在型別層宣告，手寫路由與 type alias 才會被驗證；macro 比對參數名稱做不到這點。型別層要分辨參數的來源，`Extracted<E>` 就不能同時實作 `FromRequestParts`，所以它不能用在 mount 的 axum router，也不能包在 `Option` 或 `Result` 裡。這裡不把容器放進 extensions：那是 service locator，依賴會離開型別，錯誤也回到 request 期間。
 - **同一個 request 共用的資源沒有內建機制。** 過去 request-scoped 實例由容器共用；現在由 `Extractor` 自己放進 extensions（值要是 `Clone`），或把資源交給 handler 用參數傳遞。`Extractor` 每個參數都會執行一次。
 - 依 request 呈現錯誤不再是 filter 的工作：interceptor 看不到 guard 的拒絕，middleware 看不到 guard 寫入的資料，兩者要依需求選擇。前一個 guard 寫入使用者、後一個 guard 拒絕，回應又要用到使用者時，兩者都不夠，只能由拒絕的 guard 把資料放進錯誤。
-- guard 與 proof extractor 的配對仍不被驗證：route 用了讀 extensions 的 `AuthUser` 卻沒掛 guard，要到 request 才回 401。`Extractor` 沒有這個問題，因為 handler 自己宣告了來源。
+- guard 與 proof extractor 的配對仍不被驗證：route 用了讀 extensions 的 `AuthUser` 卻沒掛 guard，要到 request 才回 401。`Extractor` 沒有這個問題，因為 handler 自己宣告了來源。（2026-12-09：`ProofGuard` 與 `Guarded<G>` 讓 guard 的結果也在型別層宣告，配對在啟動時驗證，見 ADR-0010；自己讀 extensions 的 extractor 仍然不驗證。）
 - 來自 Nest 的使用者少了 `Scope.REQUEST` 與 `@Inject(REQUEST)` 的直接對應，[對照表](../guide/15-from-nestjs.md) 指向 extractor。

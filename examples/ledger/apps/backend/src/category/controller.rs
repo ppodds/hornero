@@ -1,20 +1,18 @@
-use hornero::axum::http::header::{HeaderName, LOCATION};
 use hornero::prelude::*;
 use hornero_validation::Valid;
 
 use super::dto::{CategoryQuery, CreateCategory, UpdateCategory};
-use super::error::CategoryErrorFilter;
+use super::error::CategoryError;
 use super::service::CategoryService;
-use crate::access::GroupGuard;
+use crate::access::{GroupGuard, GroupMember};
 use crate::entity::category::Category;
 
 /// `/groups/{group_id}/categories`: a collection resource with the usual verbs, inside a group.
 /// `GroupGuard` turns away non-members before any handler runs; handlers raise `CategoryError`
-/// with `?` and `CategoryErrorFilter` picks the status; the document infers the rest from the
-/// signatures.
+/// with `?`, its `#[status]` attributes pick the status, and `#[raises]` lists the ones a route
+/// documents; the document infers the rest from the signatures.
 #[controller("/groups/{group_id}/categories")]
 #[guards(GroupGuard)]
-#[filters(CategoryErrorFilter)]
 #[api_tags("Categories")]
 pub struct CategoryController {
     categories: Arc<CategoryService>,
@@ -28,48 +26,50 @@ impl CategoryController {
     #[get("/")]
     async fn list(
         &self,
-        Path(group_id): Path<i32>,
+        me: GroupMember,
         Valid(Query(query)): Valid<Query<CategoryQuery>>,
     ) -> Result<Json<Vec<Category>>, HttpError> {
-        Ok(Json(self.categories.list(group_id, query.kind).await?))
+        Ok(Json(self.categories.list(me.group_id, query.kind).await?))
     }
 
     /// Finds one category.
     #[get("/{id}")]
+    #[raises(CategoryError::NotFound)]
     async fn find_one(
         &self,
-        Path((group_id, id)): Path<(i32, i32)>,
+        me: GroupMember,
+        Path((_, id)): Path<(i32, i32)>,
     ) -> Result<Json<Category>, HttpError> {
-        Ok(Json(self.categories.get(group_id, id).await?))
+        Ok(Json(self.categories.get(me.group_id, id).await?))
     }
 
     /// Creates a category.
     ///
     /// The name is trimmed, and the color stored in lowercase.
     #[post("/")]
-    #[api_response(201, description = "The created category; `Location` is its URL")]
-    #[api_response(409, description = "A category of this kind already has this name")]
+    #[api_response(201, description = "The created category")]
+    #[raises(CategoryError::Duplicate)]
     async fn create(
         &self,
-        Path(group_id): Path<i32>,
+        me: GroupMember,
         Valid(Json(input)): Valid<Json<CreateCategory>>,
-    ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<Category>), HttpError> {
-        let category = self.categories.create(group_id, input).await?;
-        let location = crate::location(&format!("groups/{group_id}/categories"), category.id);
-        Ok((StatusCode::CREATED, [(LOCATION, location)], Json(category)))
+    ) -> Result<Created<Category>, HttpError> {
+        let category = self.categories.create(me.group_id, input).await?;
+        Ok(Created::child(category.id, category))
     }
 
     /// Renames or restyles a category.
     ///
     /// Absent fields stay as they are. `kind` is not accepted: it is fixed at creation.
     #[patch("/{id}")]
-    #[api_response(409, description = "A category of this kind already has this name")]
+    #[raises(CategoryError::NotFound, CategoryError::Duplicate)]
     async fn update(
         &self,
-        Path((group_id, id)): Path<(i32, i32)>,
+        me: GroupMember,
+        Path((_, id)): Path<(i32, i32)>,
         Valid(Json(input)): Valid<Json<UpdateCategory>>,
     ) -> Result<Json<Category>, HttpError> {
-        Ok(Json(self.categories.update(group_id, id, input).await?))
+        Ok(Json(self.categories.update(me.group_id, id, input).await?))
     }
 
     /// Deletes a category.
@@ -78,12 +78,13 @@ impl CategoryController {
     /// manage the group's categories.
     #[delete("/{id}")]
     #[api_response(204, description = "Deleted")]
-    #[api_response(409, description = "Transactions are still filed under the category")]
+    #[raises(CategoryError::NotFound, CategoryError::InUse)]
     async fn remove(
         &self,
-        Path((group_id, id)): Path<(i32, i32)>,
+        me: GroupMember,
+        Path((_, id)): Path<(i32, i32)>,
     ) -> Result<StatusCode, HttpError> {
-        self.categories.delete(group_id, id).await?;
+        self.categories.delete(me.group_id, id).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 }

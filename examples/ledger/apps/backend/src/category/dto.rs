@@ -1,51 +1,52 @@
 use garde::Validate;
 use hornero::openapi::{IntoParams, ToSchema};
+use hornero_validation::ValidationDoc;
 use serde::Deserialize;
 
 use crate::common::{not_blank, not_blank_if_present};
 use crate::entity::Kind;
 
 /// A new category.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CreateCategory {
     /// 1 to 30 characters, trimmed; unique among the categories of the same kind.
     #[garde(length(chars, min = 1, max = 30), custom(not_blank))]
-    #[schema(min_length = 1, max_length = 30, example = "Food")]
+    #[schema(example = "Food")]
     pub name: String,
     #[garde(skip)]
     pub kind: Kind,
     /// A `#RRGGBB` color.
     #[garde(pattern(r"^#[0-9a-fA-F]{6}$"))]
-    #[schema(pattern = r"^#[0-9a-fA-F]{6}$", example = "#f97316")]
+    #[schema(example = "#f97316")]
     pub color: String,
     /// 1 to 8 characters, usually one emoji.
     #[garde(length(chars, min = 1, max = 8))]
-    #[schema(min_length = 1, max_length = 8, example = "🍜")]
+    #[schema(example = "🍜")]
     pub icon: String,
 }
 
 /// Changes to a category; absent fields stay as they are. The kind cannot change: the category's
 /// transactions would change sides with it.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateCategory {
     /// 1 to 30 characters, trimmed.
     #[garde(inner(length(chars, min = 1, max = 30)), custom(not_blank_if_present))]
-    #[schema(nullable = false, min_length = 1, max_length = 30)]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     /// A `#RRGGBB` color.
     #[garde(inner(pattern(r"^#[0-9a-fA-F]{6}$")))]
-    #[schema(nullable = false, pattern = r"^#[0-9a-fA-F]{6}$")]
+    #[schema(nullable = false)]
     pub color: Option<String>,
     /// 1 to 8 characters.
     #[garde(inner(length(chars, min = 1, max = 8)))]
-    #[schema(nullable = false, min_length = 1, max_length = 8)]
+    #[schema(nullable = false)]
     pub icon: Option<String>,
 }
 
 /// Filters for the category list.
-#[derive(Deserialize, Validate, IntoParams)]
+#[derive(Deserialize, Validate, IntoParams, ValidationDoc)]
 #[into_params(parameter_in = Query)]
 pub struct CategoryQuery {
     /// Only the categories of this kind.

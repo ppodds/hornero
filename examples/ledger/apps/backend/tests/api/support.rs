@@ -20,11 +20,14 @@ use tower_sessions::cookie::Cookie;
 pub const PASSWORD: &str = "correct horse battery";
 
 /// Every test gets its own in-memory database instead of the file configured in `config.toml`.
-/// One connection: each connection to `sqlite::memory:` is a database of its own.
+/// One connection: each connection to `sqlite::memory:` is a database of its own. A query that
+/// waits for it while a database transaction holds it never gets it, so it fails fast instead of
+/// after sqlx's 30 seconds: that is a service reaching for `self.db.conn()` in a transaction.
 pub fn in_memory() -> DatabaseConfig {
     DatabaseConfig {
         url: "sqlite::memory:".into(),
         max_connections: 1,
+        acquire_timeout_secs: Some(2),
     }
 }
 

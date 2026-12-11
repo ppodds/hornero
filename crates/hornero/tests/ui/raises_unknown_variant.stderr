@@ -1,0 +1,8 @@
+error[E0599]: no variant named `Missing` found for enum `TodoError`
+  --> tests/ui/raises_unknown_variant.rs:23:25
+   |
+ 4 | enum TodoError {
+   | -------------- variant `Missing` not found here
+...
+23 |     #[raises(TodoError::Missing)]
+   |                         ^^^^^^^ variant not found in `TodoError`

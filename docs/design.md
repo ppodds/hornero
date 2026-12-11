@@ -17,6 +17,10 @@ hornero 是建立在 tokio + axum 0.8 之上的 Web framework，提供 NestJS �
 | [0007](adr/0007-no-request-scope.md) | 移除 request scope：所有 provider 在啟動時建構，request 資料走 extractor |
 | [0008](adr/0008-route-pipeline.md) | 路由 pipeline 由 hornero 執行：錯誤以 `HttpError` 值傳遞，filter 依型別轉換，renderer 統一格式 |
 | [0009](adr/0009-injectable-error-renderer.md) | 錯誤 renderer 是可注入的 provider，也渲染 404、405、panic 與關機的 503 |
+| [0010](adr/0010-guard-scope-and-proof.md) | guard 宣告套用範圍（`applies`）、證明的東西（`ProofGuard`、`Guarded<G>`）與依賴（`requires`），啟動時驗證 |
+| [0011](adr/0011-created-response.md) | `Created<T>`：201 與由路由算出的 `Location` |
+| [0012](adr/0012-error-status.md) | 錯誤的狀態碼寫在錯誤型別上（`ErrorStatus`），handler 以 `#[raises]` 宣告會拋出的錯誤 |
+| [0013](adr/0013-validation-rules-in-the-document.md) | `ValidationDoc` 把 garde 的規則寫進 OpenAPI 文件 |
 
 ---
 
@@ -129,6 +133,7 @@ slot 以 `Arc<dyn ErasedGuard>` 儲存，因此 `override_guard::<AuthGuard>(All
 ```text
 request
   → 全域 tower layers / DI middleware（Hornero::layer / Hornero::middleware / AppMiddleware）
+  → DI 建立的 tower layer（AppLayer<P>：LayerProvider 在模組裡建立）
   → 模組 tower layers / DI middleware（只包住該模組的 controller）
   → routing（axum：路徑比對、405）
   → RouteChain（hornero 執行，每一層回傳 Result<_, HttpError>）
@@ -146,7 +151,8 @@ routing 以外的部分是 tower layer 與 `axum::middleware::from_fn`。路由�
 
 | 抽象 | 簽名 | 說明 |
 |---|---|---|
-| `Guard` | `can_activate(&self, &mut GuardContext) -> Result<(), HttpError>` | 回傳 `Result` 而非 bool：自選 401/403；可寫入 `parts.extensions` |
+| `Guard` | `can_activate(&self, &mut GuardContext) -> Result<(), HttpError>` | 回傳 `Result` 而非 bool：自選 401/403；可寫入 `parts.extensions`。`applies(route)` 決定它在哪些路由上執行，`requires` 宣告它讀哪些 guard 的 proof（ADR-0010） |
+| `ProofGuard` | `check(&self, &mut GuardContext) -> Result<Self::Proof, HttpError>` | 找到某個東西的 guard（使用者、成員身分）；handler 以 `Guarded<G>` 取得 proof，配對在啟動時驗證（ADR-0010） |
 | `Interceptor` | `intercept(&self, &RouteContext, Request, CallHandler) -> Result<Response, HttpError>` | RxJS Observable 換成 async around-advice；`CallHandler::handle` 執行內層，錯誤以 `Err` 傳回（已經過 filter 轉換） |
 | `ExceptionFilter` | `type Error` 與 `catch(&self, &Self::Error, &RouteContext) -> HttpError` | Nest 的 `@Catch(Type)`：只收到 `?` 拋出、型別相符的 domain error，回傳 HTTP 錯誤；格式交給 renderer。看不到 request（它已被消耗） |
 | `ErrorRenderer` | `render(&self, &HttpError, Option<&RouteContext>) -> Response` | 應用的錯誤格式，`Hornero::error_renderer::<R>()` 註冊、在根模組解析；渲染 hornero 回應的每一個錯誤，不屬於任何路由的 404、405、panic 與 503 收到 `None`（ADR-0009） |
@@ -169,13 +175,14 @@ routing 以外的部分是 tower layer 與 `axum::middleware::from_fn`。路由�
 
 - guard、interceptor、extractor 與 handler 回傳 `Result<_, HttpError>`。`HttpError` 分兩種：用狀態碼建構的是**回答**，原樣渲染；任何 `std::error::Error` 透過 `?`（`From<E>`）轉成的是**拋出**的 domain error，記下型別、原始錯誤保留為 source，**不會**送給 client。
 - 拋出的錯誤交給 exception filter：filter 以 `type Error` 宣告型別（Nest 的 `@Catch(Type)`），hornero 用 `downcast_ref` 在 handler > controller > global 中找第一個相符的，`catch` 回傳 `HttpError`，原始錯誤仍是 source。錯誤離開 handler、extractor、interceptor 時就轉換，所以外層 interceptor 看到的是 client 會收到的狀態碼。
+- 狀態碼固定的 domain error 用 `#[derive(ErrorStatus)]` 把狀態碼寫在型別上，由 `StatusFilter<E>` 轉換；handler 以 `#[raises]` 宣告會拋出的錯誤，給文件使用（ADR-0012）。欄位錯誤是 `FieldError`，`HttpError::validation` 回應和 `Valid` 相同的 422。
 - 沒有 filter 的拋出錯誤是框架內建的 catch-all：500，log 寫出型別與「add an ExceptionFilter for it to choose the status」（只開了 axum 的 `multipart` 時，改為提示開啟 hornero 的 `multipart` feature）。不在啟動時檢查每條路由是否有 filter。axum 預設 feature 的 rejection 型別（`JsonRejection` 等，以及組成它們的變體）與 `multipart` feature 下讀取 `Multipart` 的錯誤，經 `?` 轉換時保留原本的狀態碼。
 - 保留 `impl<E: Error> From<E> for HttpError`：它讓 `?` 能用在任何錯誤上，代價是使用者無法替自己的錯誤型別寫 `From<E> for HttpError`（E0119）；有了依型別選擇的 filter，就不需要那個 `From`。
 - 錯誤只渲染一次：`Hornero::error_renderer::<R>()` 註冊的 renderer（可注入的 provider，在根模組解析），預設 RFC 9457 `application/problem+json`。hornero 接著加上錯誤攜帶的 header（`with_header` / `headers()`，`unauthorized()` 預設帶 `WWW-Authenticate: Bearer`），並把錯誤放進 response extensions，供 middleware（`HttpError::in_response`）與 5xx log 讀取。`with_details` 序列化失敗時 `details` 維持空，並以 `tracing::warn!` 記錄。
 - axum extractor 的 rejection 在 handler 參數處轉成 `HttpError`：帶有 `HttpError` 的回應（`Rejection = HttpError`、`hornero-validation` 的 `Valid`）取回原值；其他 4xx / 5xx 取狀態碼、body 文字與 header；非錯誤狀態（例如 `Redirect`）原樣送出。
 - handler 回傳的 `IntoResponse` 先渲染成回應，再從 extensions 取回 `HttpError`，所以回傳 `Result<_, HttpError>` 或自訂 `IntoResponse` 的錯誤都以值的形式交給 interceptor。
 - 5xx 的 log 寫在 router 最外層（所有全域 layer 之外），依**最終回應**決定：被 filter 轉成 4xx 的 domain error 不會留下 error log，panic 與沒被處理的錯誤各記錄一次。
-- renderer 也渲染不屬於任何路由的錯誤：404 fallback、405、panic 與關機逾時的 503，`route` 是 `None`（ADR-0009）。middleware 自己產生的回應不經過 renderer。
+- renderer 也渲染不屬於任何路由的錯誤：404 fallback、405、panic 與關機逾時的 503，`route` 是 `None`（ADR-0009）。tower layer 與 middleware 回傳的空白錯誤（沒有 body 的 4xx、5xx）在最外層由 renderer 重新渲染（ADR-0008）；有 body 的回應不變。
 - 啟動錯誤是 `BootError`，一次列出所有問題，例如：
 
 ```text
@@ -225,10 +232,10 @@ let todo: Todo = app.client().with_bearer("t").post("/todos").json(&body).await
 | crate | 提供 | 備註 |
 |---|---|---|
 | `hornero-config` | `ConfigModule::for_root(Source::new().toml(..).env("APP_")).load::<T>().section::<U>("key")` | `for_root` 在根模組註冊一次，預設 global；feature 模組用 `ConfigModule::for_feature().section::<T>(key)` 取自己的型別（非 global）；`__` 分隔巢狀 env key；設定錯誤是啟動錯誤 |
-| `hornero-validation` | `Valid<Json<T>>`、`Valid<Query<T>>`、`Valid<Form<T>>`、`Valid<Path<T>>` | garde derive 需要應用程式直接依賴 `garde` |
+| `hornero-validation` | `Valid<Json<T>>`、`Valid<Query<T>>`、`Valid<Form<T>>`、`Valid<Path<T>>`、`field_errors`、`#[derive(ValidationDoc)]`（`openapi` feature） | garde derive 需要應用程式直接依賴 `garde`；`ValidationDoc` 把 garde 的規則寫進文件（ADR-0013） |
 | `hornero-sea-orm` | `SeaOrmModule::for_root(opts)` / `for_root_with(factory)` / `.tag::<Replica>()`，提供 `Arc<Db<Tag>>` | 預設 global；模組的 identity 是 `Identity::Instance`，每次 `for_root` 都是獨立的實例，同一個 tag 註冊兩次是歧義錯誤；shutdown 時關閉連線；不做 `forFeature` |
 | `hornero-testing` | `TestApp`、`TestClient`、`TestResponse` | 走完整 pipeline，不 bind port |
-| `hornero-openapi` | `OpenApiModule::for_root(OpenApiConfig::new(..))`、`document(&routes, &config)`、`ApiSecurity`、`ApiErrors` | 從 `Routes` 與 `#[routes]` 推導的 `RouteDoc` metadata 產生文件，security 來自 guard 的 `ApiSecurity`、錯誤回應來自 filter 的 `ApiErrors`；型別能力以 autoref specialization 判斷，缺少 `ToSchema` 是 warning 而非編譯錯誤；見 [ADR-0006](adr/0006-openapi-inference.md) |
+| `hornero-openapi` | `OpenApiModule::for_root(OpenApiConfig::new(..))`、`document(&routes, &config)`、`ApiSecurity`、`ApiErrors` | 從 `Routes` 與 `#[routes]` 推導的 `RouteDoc` metadata 產生文件，security 來自 guard 的 `ApiSecurity`、錯誤回應來自 `#[raises]` 與 guard、extractor、filter 的 `ApiErrors`（同狀態碼的描述合併）、guard 讀的參數來自 `ApiParams`；型別能力以 autoref specialization 判斷，缺少 `ToSchema` 是 warning 而非編譯錯誤；見 [ADR-0006](adr/0006-openapi-inference.md) |
 
 ## 11. Nest 習慣 → Rust 替代方案
 

@@ -1,6 +1,6 @@
 # ADR-0008：路由 pipeline 由 hornero 執行，錯誤以值傳遞
 
-- 狀態：已採納，部分取代 [ADR-0004](0004-no-axum-wrapping.md)；renderer 的形式與範圍由 [ADR-0009](0009-injectable-error-renderer.md) 修改
+- 狀態：已採納，部分取代 [ADR-0004](0004-no-axum-wrapping.md)；renderer 的形式與範圍由 [ADR-0009](0009-injectable-error-renderer.md) 修改；2026-12-09 補上 tower layer 錯誤的渲染
 - 日期：2026-11-08
 
 ## 背景
@@ -32,5 +32,6 @@ ADR-0004 讓所有 enhancer 都編譯成 `axum::middleware::from_fn`，intercept
 - **handler 的回傳值仍會先渲染一次。** `Res: IntoResponse`，hornero 從回應的 extensions 把 `HttpError` 取回（`Arc::try_unwrap`）。要省掉這次渲染，`HttpError` 就不能是 `IntoResponse`（否則 `Result<T, HttpError>` 的兩種 impl 會有 E0283 歧義），代價是自訂 `IntoResponse` 的錯誤與 axum 慣用法都要改寫。這裡選擇相容。
 - **handler 參數的 rejection 失去型別。** 讀回來的是狀態碼與文字，filter 無法以 `JsonRejection` 這類型別轉換它們。要保留型別需要 hornero 自己的 `Json`、`Query` 包裝，留待之後決定。
 - renderer 只負責路由上的錯誤：404 fallback、405、panic、middleware 回傳的錯誤與關機逾時的 503 不經過路由，維持 problem+json。（ADR-0009 讓 renderer 也渲染 404、405、panic 與 503；middleware 回傳的錯誤仍不套用。）
+- **tower layer 與 middleware 的空白錯誤也由 renderer 渲染**（2026-12-09 補充）。session store 失敗的 500、`TimeoutLayer` 的 408 這類沒有 body、沒有 `Content-Type`、背後沒有 `HttpError` 的 4xx、5xx，在最外層交給 renderer 重新渲染，保留 layer 設定的 header，這樣 client 收到的每一個錯誤都是應用的格式。controller handler 自己回傳的空白狀態碼（例如 `StatusCode::CONFLICT`）是路由的選擇，不重新渲染；有 body 的回應不變。mount 的 axum router 回的空白錯誤會重新渲染：hornero 只看得到整個 router 的回應，分不出是裡面的 handler 還是 layer 回的；要原樣送出，回應加上 body 或 `Content-Type`。這是行為變更：原本空 body 的 408 現在是 problem+json。不提供關閉的設定，因為「錯誤一律由 renderer 渲染」是這份 ADR 的原則；需要依賴的 layer 改用 `AppLayer<P>`（`LayerProvider` 在模組裡建立 layer）。
 - 破壞性變更：`Interceptor` 的簽章（`Next` → `CallHandler`、回傳 `Result`）、`ExceptionFilter`（新增 `type Error`、`catch` 回傳 `HttpError`、移除 `catches`）、`From<E>` 的意義（拋出，交給 filter），以及隱藏的 `RouteHandler` 方法。
 - 只要使用 `CallHandler` 的 interceptor 與 `Extracted<E>` 都是 hornero 的概念，「隨時退回純 axum」對路由內部不再成立；handler 參數、`IntoResponse`、tower layer 與 mount 的 axum router 仍是原生的。

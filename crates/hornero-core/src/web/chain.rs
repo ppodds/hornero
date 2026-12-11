@@ -10,9 +10,11 @@ use axum::extract::Request;
 use axum::response::Response;
 use axum::routing::{MethodFilter, MethodRouter, on};
 
+use super::created;
 use super::filter::ErasedFilter;
 use super::guard::{ErasedGuard, GuardContext};
 use super::interceptor::{CallHandler, ErasedInterceptor};
+use super::pipeline;
 use super::renderer::{self, SharedRenderer};
 use super::route::RouteContext;
 use crate::error::HttpError;
@@ -29,6 +31,8 @@ pub(crate) struct RouteChain {
     /// Most specific first; the first one for the error's type maps it.
     pub(crate) filters: Vec<Arc<dyn ErasedFilter>>,
     pub(crate) renderer: SharedRenderer,
+    /// The global prefix, for [`Created::at`](crate::Created::at).
+    pub(crate) prefix: Arc<str>,
     pub(crate) endpoint: Endpoint,
 }
 
@@ -47,10 +51,12 @@ impl RouteChain {
             Ok(req) => self.clone().run_from(0, req).await,
             Err(err) => Err(err),
         };
-        match result {
+        let mut response = match result {
             Ok(response) => response,
             Err(err) => self.answer(err).await,
-        }
+        };
+        pipeline::mark_routed(&mut response);
+        response
     }
 
     async fn guard(&self, req: Request) -> Result<Request, HttpError> {
@@ -77,7 +83,14 @@ impl RouteChain {
                     let next = CallHandler::new(self.clone(), index + 1);
                     interceptor.intercept(&self.ctx, req, next).await
                 }
-                None => (self.endpoint)(req).await,
+                None => {
+                    let path = created::request_path(&req);
+                    let mut result = (self.endpoint)(req).await;
+                    if let Ok(response) = &mut result {
+                        created::resolve_location(response, &path, &self.prefix);
+                    }
+                    result
+                }
             };
             // Mapped where it leaves a stage, so outer interceptors see the status the client gets.
             match result {

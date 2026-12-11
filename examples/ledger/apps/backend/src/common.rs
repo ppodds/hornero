@@ -1,45 +1,10 @@
-//! Validation rules and error shapes shared by several modules.
+//! Validation rules shared by several modules.
 
 use chrono::NaiveDate;
-use hornero::prelude::*;
-use serde::Serialize;
 
 /// The most members a group may have: the bound of a split's participants, and of the
 /// settlement search.
 pub const MAX_MEMBERS: usize = 50;
-
-/// A field a request fails on, found by a service rather than by `garde`: the same shape as a
-/// validation failure's entries, so clients show both next to the field.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FieldError {
-    pub path: String,
-    pub message: String,
-}
-
-impl FieldError {
-    pub fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            path: path.into(),
-            message: message.into(),
-        }
-    }
-
-    /// The same error, under `parent`: `participants[0].value` in `split` is
-    /// `split.participants[0].value`, and the split itself (``) is `split`.
-    pub fn within(mut self, parent: &str) -> Self {
-        self.path = if self.path.is_empty() {
-            parent.to_owned()
-        } else {
-            format!("{parent}.{}", self.path)
-        };
-        self
-    }
-}
-
-/// The 422 of a request that names something it may not, shaped like a validation failure.
-pub fn unprocessable(errors: Vec<FieldError>) -> HttpError {
-    HttpError::unprocessable("validation failed").with_details(errors)
-}
 
 /// Rejects text that is only whitespace: names are stored trimmed.
 pub fn not_blank(value: &str, _: &()) -> garde::Result {

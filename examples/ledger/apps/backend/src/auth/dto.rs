@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use garde::Validate;
 use hornero::openapi::ToSchema;
+use hornero_validation::ValidationDoc;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,7 @@ use crate::common::not_blank;
 use crate::entity::user;
 
 /// A new account.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Register {
     /// 3 to 32 letters, digits or underscores; trimmed and lowercased, so `Alice` and `alice`
@@ -25,16 +26,16 @@ pub struct Register {
     pub username: String,
     /// What other members see: 1 to 50 characters, trimmed.
     #[garde(length(chars, min = 1, max = 50), custom(not_blank))]
-    #[schema(example = "Alice", min_length = 1, max_length = 50)]
+    #[schema(example = "Alice")]
     pub display_name: String,
     /// 8 to 128 characters, used as given.
     #[garde(length(chars, min = 8, max = 128))]
-    #[schema(min_length = 8, max_length = 128, format = Password)]
+    #[schema(format = Password)]
     pub password: String,
 }
 
 /// Credentials.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Login {
     /// Any case.

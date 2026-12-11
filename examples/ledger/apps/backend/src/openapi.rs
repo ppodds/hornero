@@ -1,9 +1,6 @@
-//! The document's metadata, and the one thing the handler signatures cannot say: the `Location`
-//! header of a 201.
+//! The document's metadata: its description and tags. The handler signatures say the rest.
 
 use hornero::openapi::OpenApiConfig;
-use hornero::openapi::utoipa::openapi::schema::{Object, Type};
-use hornero::openapi::utoipa::openapi::{Header, OpenApi, RefOr};
 
 const DESCRIPTION: &str = "\
 A shared expense tracker, built with hornero as an example of a RESTful API: groups of people \
@@ -50,22 +47,4 @@ pub fn config() -> OpenApiConfig {
             "Reports",
             "Read-only totals computed from a group's transactions.",
         )
-        .modify(document_location)
-}
-
-/// Every 201 carries the URL of what it created.
-fn document_location(doc: &mut OpenApi) {
-    for item in doc.paths.paths.values_mut() {
-        let Some(operation) = item.post.as_mut() else {
-            continue;
-        };
-        let Some(RefOr::T(created)) = operation.responses.responses.get_mut("201") else {
-            continue;
-        };
-        let mut location = Header::new(Object::with_type(Type::String));
-        location.description = Some("The URL of the created resource".into());
-        created
-            .headers
-            .insert("Location".into(), RefOr::T(location));
-    }
 }

@@ -2,12 +2,8 @@
 //! [`Session`] in every request, and its SQLite store keeps the data in the application's
 //! database, in a table of its own, `tower_sessions`.
 
-use hornero::axum::extract::Request;
-use hornero::axum::middleware::Next;
-use hornero::axum::response::Response;
 use hornero::prelude::*;
 use hornero_sea_orm::Db;
-use tower::{Layer, ServiceExt};
 use tower_sessions::cookie::SameSite;
 use tower_sessions::cookie::time::{Duration, OffsetDateTime};
 use tower_sessions::session::Error;
@@ -23,12 +19,8 @@ pub const COOKIE: &str = "ledger_session";
 /// Where the session keeps its user.
 const USER_ID: &str = "user_id";
 
-/// tower-sessions set up for the ledger, and the global middleware that runs it.
-///
-/// tower-sessions is a tower layer, but `Hornero::layer` takes one before the application is
-/// built, and the store needs the connection pool, which DI opens. So the layer is built here,
-/// as a provider, and this middleware wraps it around the rest of the request: axum's `Next` is
-/// a tower service.
+/// tower-sessions set up for the ledger: a provider, because the store needs the connection pool
+/// DI opens, and a [`LayerProvider`], so `AppLayer<Sessions>` puts its layer around every route.
 pub struct Sessions {
     store: SqliteStore,
     layer: SessionManagerLayer<SqliteStore>,
@@ -56,17 +48,14 @@ impl Sessions {
     }
 
     /// Logs `user_id` in. The session gets a new id, so one planted before the login is worth
-    /// nothing, and ends `auth.session_days` after the login: sessions do not slide.
-    ///
-    /// Saved here, though the layer saves it again (the same row) when the response is ready:
-    /// a failure the layer meets answers an empty 500, outside the API's errors, while one here
-    /// is an `AuthError` like any other.
+    /// nothing, and ends `auth.session_days` after the login: sessions do not slide. The layer
+    /// saves it when the response is ready.
     pub async fn start(&self, session: &Session, user_id: i32) -> Result<(), Error> {
         session.cycle_id().await?;
         session.insert(USER_ID, user_id).await?;
         let end = OffsetDateTime::now_utc() + Duration::days(i64::from(self.days));
         session.set_expiry(Some(Expiry::AtDateTime(end)));
-        session.save().await
+        Ok(())
     }
 
     /// The user of the session: none for a missing, made-up or expired one, which the store
@@ -86,9 +75,10 @@ impl Sessions {
     }
 }
 
-impl Middleware for Sessions {
-    async fn handle(&self, req: Request, next: Next) -> Response {
-        let Ok(response) = self.layer.clone().layer(next).oneshot(req).await;
-        response
+impl LayerProvider for Sessions {
+    type Layer = SessionManagerLayer<SqliteStore>;
+
+    fn layer(&self) -> Self::Layer {
+        self.layer.clone()
     }
 }

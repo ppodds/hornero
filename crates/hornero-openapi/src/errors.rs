@@ -1,14 +1,27 @@
 use hornero_core::{Metadata, RouteInfo};
 
-/// An exception filter whose answers are documented as error responses: the statuses a domain
-/// error turns into, written once on the filter instead of an `#[api_response]` on every handler
-/// that raises it.
+/// A guard, extractor or exception filter whose answers are documented as error responses: the
+/// statuses it rejects requests with, or a domain error turns into, written once on it instead of
+/// an `#[api_response]` on every handler.
 ///
-/// Every route the filter is tried on (global, module-wide through `AppFilter`, controller or
-/// handler) documents the [`responses`](ApiErrors::responses) the filter gives for it. The body
-/// is hornero's `ProblemDetails`, as for any 4xx or 5xx `#[api_response]`, and the route's own
-/// `#[api_response]` (the handler's or the controller's) wins for the same status. When several
-/// filters of one route document a status, the one tried first wins.
+/// Every route the enhancer runs on (globally, module-wide through `AppGuard` or `AppFilter`, on
+/// the controller or on the handler) documents the [`responses`](ApiErrors::responses) it gives
+/// for that route; a guard whose [`applies`](hornero_core::Guard::applies) leaves a route out
+/// documents nothing there. The body is hornero's `ProblemDetails` (`ValidationProblem` for a
+/// 422), as for any 4xx or 5xx `#[api_response]`.
+///
+/// Descriptions of one status from several places are merged into a list: the route's own
+/// `#[api_response]` (the handler's, then the controller's), `#[raises(..)]`, `Valid<..>`, then
+/// the guards, extractors and filters in the order they run or are tried. A route's
+/// `#[api_response(.., replace)]` keeps its own description only.
+///
+/// ```rust,ignore
+/// impl ApiErrors for SessionGuard {
+///     fn responses(_route: &RouteInfo) -> Vec<(u16, &'static str)> {
+///         vec![(401, "Not logged in, or the session has expired")]
+///     }
+/// }
+/// ```
 ///
 /// ```rust,ignore
 /// impl ApiErrors for TodoErrorFilter {
@@ -18,9 +31,9 @@ use hornero_core::{Metadata, RouteInfo};
 /// }
 /// ```
 ///
-/// hornero cannot tell which routes raise the filter's error, so it asks for every route the
-/// filter is tried on. A global filter, or one whose statuses differ by route, answers from the
-/// route's path or metadata:
+/// hornero cannot tell which routes raise a filter's error, so it asks for every route the filter
+/// is tried on; a domain error documented per route is better declared with `#[raises(..)]` (see
+/// `ErrorStatus`). An enhancer whose statuses differ by route answers from the route's metadata:
 ///
 /// ```rust,ignore
 /// impl ApiErrors for GroupErrorFilter {
@@ -38,18 +51,18 @@ use hornero_core::{Metadata, RouteInfo};
 /// responses on their own. A hand-written `Injectable` impl calls [`describe_errors`] from
 /// [`Injectable::describe`](hornero_core::Injectable::describe).
 pub trait ApiErrors {
-    /// The responses the filter answers with on `route`, which it is tried on: status code and
-    /// description. Empty when the route cannot raise the filter's error.
+    /// The responses the enhancer answers with on `route`, which it runs or is tried on: status
+    /// code and description. Empty when it cannot answer with an error there.
     fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)>;
 }
 
-/// What [`describe_errors`] stores in a filter's metadata.
+/// What [`describe_errors`] stores in an enhancer's metadata.
 #[derive(Clone, Copy)]
 pub(crate) struct ErrorsDoc {
     pub(crate) responses: fn(&RouteInfo) -> Vec<(u16, &'static str)>,
 }
 
-/// Records `F`'s [`ApiErrors`] responses in the metadata a filter describes itself with, for a
+/// Records `F`'s [`ApiErrors`] responses in the metadata an enhancer describes itself with, for a
 /// hand-written [`Injectable::describe`](hornero_core::Injectable::describe):
 ///
 /// ```rust,ignore

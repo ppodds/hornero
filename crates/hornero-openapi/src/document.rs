@@ -3,22 +3,32 @@ use std::collections::BTreeMap;
 use axum::http::{Method, StatusCode};
 use hornero_core::{RouteInfo, Routes};
 use serde_json::Value;
+use utoipa::openapi::header::Header;
 use utoipa::openapi::path::{HttpMethod, Operation, Parameter, ParameterBuilder, ParameterIn};
 use utoipa::openapi::request_body::RequestBodyBuilder;
 use utoipa::openapi::response::{Response, ResponseBuilder};
-use utoipa::openapi::schema::{ObjectBuilder, Schema, SchemaFormat, SchemaType, Type};
+use utoipa::openapi::schema::{
+    ArrayBuilder, ObjectBuilder, Schema, SchemaFormat, SchemaType, Type,
+};
 use utoipa::openapi::security::SecurityRequirement;
 use utoipa::openapi::{
     Components, Content, Deprecated, Info, OpenApi, Paths, Ref, RefOr, Required, Tag,
 };
 
-use crate::__private::{BodyDoc, ControllerDoc, OperationDoc, RouteDoc, SchemaDoc};
+use crate::__private::{
+    BodyDoc, ControllerDoc, Nested, OperationDoc, RaisedDoc, ResponseDoc, RouteDoc, SchemaDoc,
+};
 use crate::config::OpenApiConfig;
 use crate::errors::ErrorsDoc;
+use crate::params::ParamsDescription;
+use crate::rules;
 use crate::security::{SecurityDoc, SecurityScheme};
 
 /// The component name of hornero's error body.
 const PROBLEM: &str = "ProblemDetails";
+/// The component name of a 422's body, whose `errors` are `FieldError`s.
+const VALIDATION_PROBLEM: &str = "ValidationProblem";
+const FIELD_ERROR: &str = "FieldError";
 const PROBLEM_JSON: &str = "application/problem+json";
 
 /// Builds the OpenAPI document for `routes`, the route table from [`Hornero::routes`] (before
@@ -62,6 +72,9 @@ struct Builder {
     /// Tags in the order routes first use them.
     tags: Vec<String>,
     problem: bool,
+    validation_problem: bool,
+    /// The validation rules of the body types, added to their schemas once all are known.
+    rules: Vec<Nested>,
     warnings: Vec<String>,
 }
 
@@ -79,14 +92,18 @@ impl Builder {
             let mut controller_doc = OperationDoc::default();
             shared(&mut controller_doc);
             for response in controller_doc.responses {
-                if !doc
-                    .responses
-                    .iter()
-                    .any(|own| own.status == response.status)
-                {
+                // A success status the handler documents itself is the handler's; error
+                // descriptions are merged.
+                let own_success = response.status < 400
+                    && doc
+                        .responses
+                        .iter()
+                        .any(|own| own.status == response.status);
+                if !own_success {
                     doc.responses.push(response);
                 }
             }
+            doc.raised.extend(controller_doc.raised);
         }
         let label = format!(
             "{} {} ({}::{})",
@@ -126,16 +143,19 @@ impl Builder {
             operation.deprecated = Some(Deprecated::True);
         }
 
+        self.rules.append(&mut doc.rules);
         let (template, names) = path_template(route.path());
-        let parameters = self.parameters(&label, &names, &doc);
+        let parameters = self.parameters(&label, &names, &doc, route);
         if !parameters.is_empty() {
             operation.parameters = Some(parameters.into_iter().map(RefOr::T).collect());
         }
         let OperationDoc {
             body,
             returns,
+            created,
             unrecognized_return,
             responses,
+            raised,
             fallible,
             validated,
             ..
@@ -155,22 +175,24 @@ impl Builder {
             ));
         }
 
+        let (successes, errors): (Vec<ResponseDoc>, Vec<ResponseDoc>) = responses
+            .into_iter()
+            .partition(|response| response.status < 400);
         let inferred = returns.map(|body| self.content(&label, body));
-        let explicit_success = responses
+        let default_success = if created { 201 } else { 200 };
+        let explicit_success = successes
             .iter()
             .any(|response| (200..300).contains(&response.status));
         // The first success response, 204 aside, that is left without a body.
         let mut bodiless = None;
+        let mut documented = BTreeMap::new();
         if !explicit_success {
             if inferred.is_none() {
-                bodiless = Some(200);
+                bodiless = Some(default_success);
             }
-            operation
-                .responses
-                .responses
-                .insert("200".into(), response("OK", inferred.clone()));
+            documented.insert(default_success, (reason(default_success), inferred.clone()));
         }
-        for explicit in responses {
+        for explicit in successes {
             let status = explicit.status;
             let content = match explicit.body {
                 Some(body) => Some(self.content(&label, body)),
@@ -180,14 +202,18 @@ impl Builder {
                     }
                     inferred.clone()
                 }
-                None if status >= 400 => Some(self.problem()),
                 None => None,
             };
             let description = explicit.description.unwrap_or_else(|| reason(status));
-            operation
-                .responses
-                .responses
-                .insert(status.to_string(), response(&description, content));
+            documented.insert(status, (description, content));
+        }
+        for (status, (description, content)) in documented {
+            // `Created<T>` sets `Location` on its 201, however it is described.
+            let location = created && status == 201;
+            operation.responses.responses.insert(
+                status.to_string(),
+                response(&description, content, location),
+            );
         }
         // A body the signature hides: `#[routes]` only reads the syntax, so an alias or an
         // opaque type would otherwise lose it without a word.
@@ -199,20 +225,27 @@ impl Builder {
                 ),
             );
         }
-        // The route's exception filters: what its domain errors turn into. The route's own
-        // `#[api_response]` was inserted first, so it wins for the same status.
-        for (status, description) in filter_responses(route) {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                operation.responses.responses.entry(status.to_string())
-            {
-                entry.insert(response(description, Some(self.problem())));
+
+        for raised in &raised {
+            let mapped = route
+                .filters()
+                .iter()
+                .any(|filter| filter.error_type() == Some(raised.type_id));
+            if !mapped {
+                self.warn(
+                    &label,
+                    &format!(
+                        "the route raises `{0}`, but none of its exception filters maps it, so it answers 500; register `AppFilter<StatusFilter<{0}>>`",
+                        raised.type_name
+                    ),
+                );
             }
         }
-        if validated && !operation.responses.responses.contains_key("422") {
-            let content = Some(self.problem());
+        let error_responses = self.error_responses(&label, route, errors, raised, validated);
+        for (status, (description, content)) in error_responses {
             operation.responses.responses.insert(
-                "422".into(),
-                response("The request failed validation", content),
+                status.to_string(),
+                response(&description, Some(content), false),
             );
         }
         if fallible {
@@ -221,7 +254,7 @@ impl Builder {
                 .responses
                 .responses
                 .entry("default".into())
-                .or_insert_with(|| response("Error", content));
+                .or_insert_with(|| response("Error", content, false));
         }
 
         operation.security = self.security(route);
@@ -229,11 +262,19 @@ impl Builder {
             .add_path_operation(template, vec![method], operation);
     }
 
-    /// Path parameters in path order, then query parameters in handler order. Path parameters the
-    /// handler does not extract, or extracts without a schema, are documented as strings.
-    fn parameters(&mut self, label: &str, names: &[String], doc: &OperationDoc) -> Vec<Parameter> {
+    /// Path parameters in path order, then query parameters in handler order. A path parameter the
+    /// handler does not describe is taken from the guards and extractors of the route that
+    /// describe it with `ApiParams`, else documented as a string, with a warning when `#[routes]`
+    /// described the handler (a hand-written route cannot say more).
+    fn parameters(
+        &mut self,
+        label: &str,
+        names: &[String],
+        doc: &OperationDoc,
+        route: &RouteInfo,
+    ) -> Vec<Parameter> {
         let mut path: Vec<Option<Parameter>> = vec![None; names.len()];
-        let mut query = Vec::new();
+        let mut query: Vec<Parameter> = Vec::new();
 
         if !doc.path.is_empty() && doc.path.len() != names.len() {
             self.warn(
@@ -272,11 +313,163 @@ impl Builder {
             }
         }
 
+        // What the route's guards and extractors read, where the handler says nothing: the whole
+        // parameter, or its description when the handler extracts it undescribed (a tuple
+        // `Path<(i32, i32)>`, say).
+        let fill = |own: &mut Parameter, param: Parameter| {
+            if own.description.is_none() {
+                own.description = param.description;
+            }
+        };
+        for enhancer in route.guards().iter().chain(route.extractors()) {
+            let Some(described) = enhancer.meta::<ParamsDescription>() else {
+                continue;
+            };
+            for param in (described.params)() {
+                match param.parameter_in {
+                    ParameterIn::Path => {
+                        if let Some(index) = names.iter().position(|name| *name == param.name) {
+                            match &mut path[index] {
+                                Some(own) => fill(own, param),
+                                slot @ None => *slot = Some(param),
+                            }
+                        }
+                    }
+                    _ => match query.iter_mut().find(|own| own.name == param.name) {
+                        Some(own) => fill(own, param),
+                        None => query.push(param),
+                    },
+                }
+            }
+        }
+
+        let described = route.meta::<RouteDoc>().is_some();
         let string = || -> RefOr<Schema> { ObjectBuilder::new().schema_type(Type::String).into() };
-        path.into_iter()
-            .zip(names)
-            .map(|(param, name)| param.unwrap_or_else(|| path_parameter(name, string())))
-            .chain(query)
+        let mut parameters = Vec::with_capacity(path.len() + query.len());
+        for (param, name) in path.into_iter().zip(names) {
+            let param = param.unwrap_or_else(|| {
+                if described {
+                    self.warn(
+                        label,
+                        &format!(
+                            "nothing describes the path parameter `{name}`, so it is documented as a string; extract it with `Path<..>`, or describe it on the guard or extractor that reads it with `ApiParams`"
+                        ),
+                    );
+                }
+                path_parameter(name, string())
+            });
+            parameters.push(param);
+        }
+        parameters.extend(query);
+        parameters
+    }
+
+    /// The error responses of a route, by status, merging what each source says: the route's own
+    /// `#[api_response]`s, the handler's before the controller's (`replace` keeps out the
+    /// descriptions inferred after them), `#[raises]`, `Valid<..>`, then the guards, extractors and
+    /// filters documenting `ApiErrors`, in the order they run or are tried.
+    ///
+    /// A 422 without a body of its own is a `ValidationProblem` when what answers it always lists
+    /// `FieldError`s (`Valid<..>`, a raised `#[status(422, details)]`), and a `ProblemDetails`
+    /// when anything else may answer it too.
+    fn error_responses(
+        &mut self,
+        label: &str,
+        route: &RouteInfo,
+        explicit: Vec<ResponseDoc>,
+        raised: Vec<RaisedDoc>,
+        validated: bool,
+    ) -> BTreeMap<u16, (String, (String, Content))> {
+        #[derive(Default)]
+        struct Merged {
+            descriptions: Vec<String>,
+            body: Option<(String, Content)>,
+            replaced: bool,
+            /// Some source answers with `FieldError`s in `errors`.
+            field_errors: bool,
+            /// Some source answers with something else, or nobody knows what.
+            other: bool,
+        }
+        impl Merged {
+            fn describe(&mut self, description: &str) {
+                if !self.replaced && !self.descriptions.iter().any(|d| d == description) {
+                    self.descriptions.push(description.to_owned());
+                }
+            }
+        }
+
+        let mut merged: BTreeMap<u16, Merged> = BTreeMap::new();
+        for response in explicit {
+            let entry = merged.entry(response.status).or_default();
+            // The handler's `replace` keeps the controller's description out too; the controller's
+            // keeps the handler's own, which come first.
+            if entry.replaced {
+                continue;
+            }
+            if let Some(description) = &response.description {
+                entry.describe(description);
+            }
+            if let Some(body) = response.body
+                && entry.body.is_none()
+            {
+                entry.body = Some(self.content(label, body));
+            }
+            entry.replaced = response.replace;
+        }
+        for variant in raised.into_iter().flat_map(|raised| raised.statuses) {
+            let entry = merged.entry(variant.status).or_default();
+            if let Some(description) = variant.description {
+                entry.describe(description);
+            }
+            // The derive requires a 422's `details` to be `Vec<FieldError>`.
+            if variant.details {
+                entry.field_errors = true;
+            } else {
+                entry.other = true;
+            }
+        }
+        if validated {
+            let entry = merged.entry(422).or_default();
+            entry.describe("The request failed validation");
+            entry.field_errors = true;
+        }
+        let enhancers = route
+            .guards()
+            .iter()
+            .chain(route.extractors())
+            .chain(route.filters());
+        for enhancer in enhancers {
+            let Some(errors) = enhancer.meta::<ErrorsDoc>() else {
+                continue;
+            };
+            for (status, description) in (errors.responses)(route) {
+                let entry = merged.entry(status).or_default();
+                entry.describe(description);
+                entry.other = true;
+            }
+        }
+
+        merged
+            .into_iter()
+            .map(|(status, merged)| {
+                let description = match merged.descriptions.as_slice() {
+                    [] => reason(status),
+                    [one] => one.clone(),
+                    many => many
+                        .iter()
+                        .map(|description| format!("- {description}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                let body = merged.body.unwrap_or_else(|| {
+                    if status == 422 && merged.field_errors && !merged.other {
+                        self.validation_problem()
+                    } else {
+                        self.problem()
+                    }
+                });
+                (status, (description, body))
+            })
             .collect()
     }
 
@@ -290,6 +483,14 @@ impl Builder {
         (
             PROBLEM_JSON.to_owned(),
             Content::new(Some(Ref::from_schema_name(PROBLEM))),
+        )
+    }
+
+    fn validation_problem(&mut self) -> (String, Content) {
+        self.validation_problem = true;
+        (
+            PROBLEM_JSON.to_owned(),
+            Content::new(Some(Ref::from_schema_name(VALIDATION_PROBLEM))),
         )
     }
 
@@ -395,6 +596,17 @@ impl Builder {
         if self.problem {
             self.register(PROBLEM, &problem_schema());
         }
+        if self.validation_problem {
+            self.register(VALIDATION_PROBLEM, &validation_problem_schema());
+            self.register(FIELD_ERROR, &field_error_schema());
+        }
+        let (mut applied, mut warnings) = (Vec::new(), Vec::new());
+        for nested in std::mem::take(&mut self.rules) {
+            rules::apply_to_component(&mut self.schemas, nested, &mut applied, &mut warnings);
+        }
+        for warning in warnings {
+            self.push_warning(warning);
+        }
 
         let mut info = Info::new(config.title.clone(), config.version.clone());
         info.description = config.description.clone();
@@ -471,14 +683,22 @@ fn collect_references(value: &Value, found: &mut impl FnMut(&str)) {
     }
 }
 
-fn response(description: &str, content: Option<(String, Content)>) -> RefOr<Response> {
-    let builder = ResponseBuilder::new().description(description);
-    match content {
-        Some((content_type, content)) => builder.content(content_type, content),
-        None => builder,
+/// A response; `location` adds the `Location` header of a `Created<T>`.
+fn response(
+    description: &str,
+    content: Option<(String, Content)>,
+    location: bool,
+) -> RefOr<Response> {
+    let mut builder = ResponseBuilder::new().description(description);
+    if let Some((content_type, content)) = content {
+        builder = builder.content(content_type, content);
     }
-    .build()
-    .into()
+    if location {
+        let mut header = Header::new(ObjectBuilder::new().schema_type(Type::String));
+        header.description = Some("The URL of the created resource".into());
+        builder = builder.header("Location", header);
+    }
+    builder.build().into()
 }
 
 fn path_parameter(name: &str, schema: RefOr<Schema>) -> Parameter {
@@ -554,6 +774,33 @@ fn path_template(path: &str) -> (String, Vec<String>) {
 
 /// The body of every hornero error response, as `HttpError::to_problem` renders it.
 fn problem_schema() -> RefOr<Schema> {
+    problem_object(
+        "An RFC 9457 problem details object: the body of every error response.",
+        ObjectBuilder::new()
+            .schema_type(SchemaType::AnyValue)
+            .description(Some(
+                "Details, if any; for a validation failure, a list of `FieldError`s.",
+            ))
+            .into(),
+    )
+    .into()
+}
+
+/// The body of a 422, as `HttpError::validation` renders it.
+fn validation_problem_schema() -> RefOr<Schema> {
+    problem_object(
+        "A problem details object for a request that failed validation, listing every field at fault.",
+        ArrayBuilder::new()
+            .items(Ref::from_schema_name(FIELD_ERROR))
+            .description(Some("What is wrong with each field."))
+            .into(),
+    )
+    .required("errors")
+    .into()
+}
+
+/// One entry of a validation failure's `errors`, as `hornero::FieldError` serializes.
+fn field_error_schema() -> RefOr<Schema> {
     let string = |description: &str| {
         ObjectBuilder::new()
             .schema_type(Type::String)
@@ -561,7 +808,26 @@ fn problem_schema() -> RefOr<Schema> {
     };
     ObjectBuilder::new()
         .schema_type(Type::Object)
-        .description(Some("An RFC 9457 problem details object: the body of every error response."))
+        .description(Some("A field a request fails on."))
+        .property(
+            "path",
+            string("Where the field is, with dots and indices (`split.shares[1].amount`); empty for the input as a whole."),
+        )
+        .property("message", string("What is wrong with it."))
+        .required("path")
+        .required("message")
+        .into()
+}
+
+fn problem_object(description: &str, errors: RefOr<Schema>) -> ObjectBuilder {
+    let string = |description: &str| {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .description(Some(description))
+    };
+    ObjectBuilder::new()
+        .schema_type(Type::Object)
+        .description(Some(description))
         .property("type", string("A URI identifying the problem type; `about:blank` when the status code says it all."))
         .property("title", string("The status code's reason phrase."))
         .property(
@@ -572,37 +838,11 @@ fn problem_schema() -> RefOr<Schema> {
                 .description(Some("The HTTP status code.")),
         )
         .property("detail", string("What went wrong in this occurrence."))
-        .property(
-            "errors",
-            ObjectBuilder::new()
-                .schema_type(SchemaType::AnyValue)
-                .description(Some("Details, if any; for a validation failure, a list of `{ path, message }` objects.")),
-        )
+        .property("errors", errors)
         .required("type")
         .required("title")
         .required("status")
         .required("detail")
-        .into()
-}
-
-/// The responses the exception filters of `route` document with `ApiErrors`, in the order the
-/// filters are tried: for a status several filters document, the one tried first.
-fn filter_responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
-    let mut responses: Vec<(u16, &'static str)> = Vec::new();
-    for filter in route.filters() {
-        let Some(errors) = filter.meta::<ErrorsDoc>() else {
-            continue;
-        };
-        for (status, description) in (errors.responses)(route) {
-            if !responses
-                .iter()
-                .any(|(documented, _)| *documented == status)
-            {
-                responses.push((status, description));
-            }
-        }
-    }
-    responses
 }
 
 #[cfg(test)]

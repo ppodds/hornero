@@ -39,6 +39,9 @@ export type TransactionQuery = NonNullable<
 
 /** The API's RFC 9457 problem document. */
 export type Problem = Schemas['ProblemDetails']
+/** The problem document of a 422: every field at fault, under `errors`. */
+export type ValidationProblem = Schemas['ValidationProblem']
+export type FieldError = Schemas['FieldError']
 
 /** A failed request: the status and the problem document the API answered with. */
 export class ApiError extends Error {
@@ -50,15 +53,14 @@ export class ApiError extends Error {
     this.name = 'ApiError'
   }
 
-  /** The `{ path, message }` list of a 422, keyed by field. */
+  /** The field errors of a 422, keyed by field: the first message of each. */
   get fieldErrors(): Record<string, string> {
-    const errors = this.problem.errors
+    if (this.status !== 422) return {}
+    const { errors } = this.problem as Partial<ValidationProblem>
     if (!Array.isArray(errors)) return {}
     const fields: Record<string, string> = {}
-    for (const entry of errors as { path?: string; message?: string }[]) {
-      if (entry.path && entry.message && !(entry.path in fields)) {
-        fields[entry.path] = entry.message
-      }
+    for (const { path, message } of errors) {
+      if (path && !(path in fields)) fields[path] = message
     }
     return fields
   }

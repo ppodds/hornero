@@ -1354,6 +1354,7 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "tokio-util",
  "tower",
@@ -1427,10 +1428,21 @@ dependencies = [
  "garde",
  "hornero",
  "hornero-testing",
+ "hornero-validation-macros",
  "http",
  "serde",
  "serde_json",
  "tokio",
+ "utoipa",
+]
+
+[[package]]
+name = "hornero-validation-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1750,6 +1762,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror",
  "tokio",
  "tower",
  "tower-http",

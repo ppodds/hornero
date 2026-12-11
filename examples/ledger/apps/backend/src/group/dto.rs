@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use garde::Validate;
 use hornero::openapi::ToSchema;
+use hornero_validation::ValidationDoc;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::dto::UserRef;
@@ -8,22 +9,22 @@ use crate::common::{not_blank, not_blank_if_present};
 use crate::entity::Role;
 
 /// A new group. The caller becomes its owner.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CreateGroup {
     /// 1 to 50 characters, trimmed; need not be unique.
     #[garde(length(chars, min = 1, max = 50), custom(not_blank))]
-    #[schema(example = "東京五日遊", min_length = 1, max_length = 50)]
+    #[schema(example = "東京五日遊")]
     pub name: String,
 }
 
 /// Changes to a group; absent fields stay as they are.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateGroup {
     /// 1 to 50 characters, trimmed.
     #[garde(inner(length(chars, min = 1, max = 50)), custom(not_blank_if_present))]
-    #[schema(nullable = false, min_length = 1, max_length = 50)]
+    #[schema(nullable = false)]
     pub name: Option<String>,
 }
 
@@ -63,13 +64,13 @@ fn default_days() -> u32 {
 }
 
 /// A new invite.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInvite {
     /// How long the invite works, 1 to 30 days; 7 when absent.
     #[serde(default = "default_days")]
     #[garde(range(min = 1, max = 30))]
-    #[schema(minimum = 1, maximum = 30, default = 7)]
+    #[schema(default = 7)]
     pub expires_in_days: u32,
 }
 

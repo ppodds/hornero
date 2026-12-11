@@ -101,8 +101,9 @@ assert_eq!(app.client().get("/docs/").await.status(), StatusCode::OK);
 | `Json(body): Json<T>` | `application/json` 的 request body |
 | `Form(body): Form<T>` | `application/x-www-form-urlencoded` 的 request body |
 | `form: Multipart`（`multipart` feature） | `multipart/form-data` 的 request body。簽名說不出欄位，所以 schema 只是 `object`，並產生 warning；用 `#[api_body]` 描述欄位（見下一節的範例） |
-| `Valid(..): Valid<E>` | `E` 的推導結果，加上 422 回應 |
+| `Valid(..): Valid<E>` | `E` 的推導結果，加上 422 回應，body 是 `ValidationProblem`（見下方的錯誤回應）；`E` 的型別有 [`ValidationDoc`](11-validation.md#規則寫進-openapi-文件validationdoc) 時，garde 的規則也寫進 schema |
 | 回傳 `Json<T>` | 200，`application/json` |
+| 回傳 `Created<T>` | 201，`application/json`，加上 `Location` header |
 | 回傳 `(StatusCode, Json<T>)`、`(StatusCode, HeaderMap, Json<T>)` | tuple 最後一個元素決定 body；狀態碼要用 `#[api_response]` 說明 |
 | 回傳 `Result<T, E>` | `T` 的推導結果，加上 `default` 回應（problem+json） |
 | 回傳 `String`、`&'static str` / `Html<_>` | `text/plain` / `text/html` 字串 |
@@ -113,7 +114,49 @@ assert_eq!(app.client().get("/docs/").await.status(), StatusCode::OK);
 | controller 名稱 | tag：`TodoController` 是 `Todo` |
 | handler 名稱 | `operationId`：`TodoController_create` |
 
-其他參數（`AuthUser` 這類自訂 extractor、`HeaderMap`、`Extension`）不影響文件。
+其他參數（`Guarded<G>`、自訂 extractor、`HeaderMap`、`Extension`）不影響文件。guard 與 extractor 讀的參數、會回的錯誤由它們自己描述，見 [身分驗證：從 guard 推導](#身分驗證從-guard-推導) 與 [錯誤回應](#錯誤回應從-guardextractor-與-filter-推導)。
+
+**201 與 `Location`。** 建立資源的 handler 回傳 `Created<T>`：`Created::child(id, body)` 的 `Location` 是 request 的路徑加上 `/{id}`，`Created::at(path, body)` 是 global prefix 底下的 `path`，`Created::new(url, body)` 照原樣使用。文件從回傳型別就知道狀態碼、body 與 header，不必再寫 `#[api_response(201)]`：
+
+```rust
+use hornero::openapi::{OpenApiConfig, ToSchema, document};
+use hornero::prelude::*;
+use serde::Serialize;
+
+#[derive(Serialize, ToSchema)]
+struct Todo {
+    id: u64,
+}
+
+#[controller("/todos")]
+struct TodoController;
+
+#[routes]
+impl TodoController {
+    #[post("/")]
+    async fn create(&self) -> Created<Todo> {
+        Created::child(42, Todo { id: 42 })
+    }
+}
+
+#[module(controllers = [TodoController])]
+struct AppModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let hornero = Hornero::new(AppModule).global_prefix("/api");
+let doc = serde_json::to_value(document(&hornero.routes().unwrap(), &OpenApiConfig::new("Todos", "1.0"))).unwrap();
+let created = &doc["paths"]["/api/todos"]["post"]["responses"]["201"];
+assert_eq!(created["headers"]["Location"]["schema"]["type"], "string");
+
+let app = hornero_testing::TestApp::from_hornero(hornero).build().await.unwrap();
+let res = app.client().post("/api/todos").await;
+assert_eq!(res.status(), StatusCode::CREATED);
+assert_eq!(res.header("location"), Some("/api/todos/42"));
+# }
+```
+
+`child` 與 `at` 的位置由路由算出，所以只能當 controller handler 的回應；掛載的 axum router 裡請用 `Created::new`。
 
 body 與參數的型別這樣對應到 schema：
 
@@ -133,14 +176,15 @@ body 與參數的型別這樣對應到 schema：
 
 - **型別別名與自訂 extractor 認不出來**。
   - 參數：`type Body = Json<Todo>` 或自製的 body extractor，用 `#[api_body]` 說明。反過來，名稱是 `Multipart` 的型別都會當成 axum 的 `Multipart`。
-  - 回傳型別：`type Created<T> = (StatusCode, Json<T>)`、`Response`、`impl IntoResponse` 這類型別看不出 body。成功回應（204 除外）因此沒有 body 時，會產生 warning。解決方法有兩種：在簽名直接寫出 `Json<T>`，或用 `#[api_response(201, body = T)]` 說明。只有 `#[api_response(201)]`、沒有寫 `body` 不夠，因為 2xx 的 body 仍然是從回傳型別推導的。
-- **garde 的規則不會變成 schema 的限制**。`#[garde(length(min = 1))]` 不會出現在文件裡；需要的話，用 utoipa 的 `#[schema(min_length = 1)]` 再寫一次。
+  - 回傳型別：`type Made<T> = (StatusCode, Json<T>)`、`Response`、`impl IntoResponse` 這類型別看不出 body。成功回應（204 除外）因此沒有 body 時，會產生 warning。解決方法有兩種：在簽名直接寫出 `Json<T>`（或 `Created<T>`），或用 `#[api_response(201, body = T)]` 說明。只有 `#[api_response(201)]`、沒有寫 `body` 不夠，因為 2xx 的 body 仍然是從回傳型別推導的。
+- **名稱是 `Created` 的型別都會當成 hornero 的 `Created<T>`**。
 
 ## 補充推導不出來的部分
 
 | 屬性 | 位置 | 作用 |
 |---|---|---|
-| `#[api_response(status, description = "..", body = T, content_type = "..")]` | handler，或 `#[controller]` 下方 | 一個回應；除了狀態碼都可以省略 |
+| `#[api_response(status, description = "..", body = T, content_type = "..", replace)]` | handler，或 `#[controller]` 下方 | 一個回應；除了狀態碼都可以省略。錯誤狀態碼的說明會和推導出來的合併；`replace` 讓推導出來的說明不列入，handler 上的 `replace` 也蓋過 controller 的 |
+| `#[raises(E::Variant, ..)]`、`#[raises(E)]` | handler，或 `#[controller]` 下方 | 這條路由會拋出的錯誤；狀態碼與說明來自 `E` 的 [`#[status]`](08-errors.md#errorstatus狀態碼寫在錯誤型別上)，`#[raises(E)]` 是 `E` 的每一個 4xx |
 | `#[api_body(T, content_type = "..")]` | handler | request body，覆蓋推導的結果；`content_type` 預設 `application/json` |
 | `#[api_tags("A", "B")]` | handler，或 `#[controller]` 下方 | 取代預設的 tag |
 | `#[api_exclude]` | handler，或 `#[controller]` 下方 | 不出現在文件裡 |
@@ -148,11 +192,11 @@ body 與參數的型別這樣對應到 schema：
 沒有寫 `body` 的 `#[api_response]` 依狀態碼決定 body：
 
 - **2xx**（204 除外）沿用從回傳型別推導的 body，所以 `#[api_response(201)]` 就足以把 `(StatusCode, Json<Todo>)` 說清楚。
-- **4xx、5xx** 是 hornero 的錯誤格式：`application/problem+json` 的 `ProblemDetails` schema（見 [錯誤處理](08-errors.md)）。exception filter 產生的狀態碼可以不寫，見 [錯誤回應：從 exception filter 推導](#錯誤回應從-exception-filter-推導)。用 `Hornero::error_renderer::<R>()` 換掉格式時，文件推導不出新的格式，請用 `.modify` 改寫錯誤回應的 media type 與 schema。
+- **4xx、5xx** 是 hornero 的錯誤格式：`application/problem+json` 的 `ProblemDetails` schema（見 [錯誤處理](08-errors.md)），422 一定列出欄位錯誤時（只有 `Valid<E>` 與 `#[status(422, details)]` 會回它）是 `ValidationProblem`，它的 `errors` 是必填的 `FieldError` 陣列；其他來源也可能回 422 時，仍是 `ProblemDetails`。guard、extractor 與 filter 產生的狀態碼可以不寫，見 [錯誤回應](#錯誤回應從-guardextractor-與-filter-推導)。用 `Hornero::error_renderer::<R>()` 換掉格式時，文件推導不出新的格式，請用 `.modify` 改寫錯誤回應的 media type 與 schema。
 - 只要宣告了任何 2xx，就不會再自動加上 200。
 - `description` 預設是狀態碼的標準說明，例如 `Not Found`。
 
-寫在 `#[controller]` 下方的 `#[api_response]` 套用到每一條路由，handler 自己寫了同一個狀態碼時以 handler 為準。
+寫在 `#[controller]` 下方的 `#[api_response]` 套用到每一條路由。成功的狀態碼，handler 自己寫了就以 handler 為準；錯誤的狀態碼則合併說明。
 
 ```rust
 use hornero::axum::extract::Multipart;
@@ -227,7 +271,7 @@ assert!(doc["paths"]["/files/debug"].is_null());
 替負責驗證身分的 guard 實作 `ApiSecurity`，經過它的每一條路由（全域的 `Hornero::guard`、模組的 `AppGuard`、controller 或 handler 上的 `#[guards]`）都會在文件裡要求這個 security scheme，Swagger UI 也會出現「Authorize」按鈕。不需要像 Nest 那樣在每個 controller 上重複 `@ApiBearerAuth()`：
 
 ```rust
-use hornero::openapi::{ApiSecurity, SecurityScheme};
+use hornero::openapi::{ApiErrors, ApiSecurity, SecurityScheme};
 use hornero::prelude::*;
 use hornero::RouteInfo;
 
@@ -238,10 +282,12 @@ struct Public;
 struct AuthGuard;
 
 impl Guard for AuthGuard {
-    async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
-        if ctx.route.meta::<Public>().is_some() {
-            return Ok(());
-        }
+    // Public 的路由不執行它，文件也就不要求 token。
+    fn applies(route: &RouteContext) -> bool {
+        route.meta::<Public>().is_none()
+    }
+
+    async fn can_activate(&self, _ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
         // 檢查 bearer token……
         Ok(())
     }
@@ -251,10 +297,12 @@ impl ApiSecurity for AuthGuard {
     fn scheme() -> (&'static str, SecurityScheme) {
         ("bearer", SecurityScheme::bearer_jwt())
     }
+}
 
-    // 和 can_activate 的判斷一致：Public 的路由不需要 token。
-    fn required(route: &RouteInfo) -> bool {
-        route.meta::<Public>().is_none()
+/// 沒有 token 時回 401：每條執行這個 guard 的路由都會列出它。
+impl ApiErrors for AuthGuard {
+    fn responses(_: &RouteInfo) -> Vec<(u16, &'static str)> {
+        vec![(401, "Missing or invalid token")]
     }
 }
 
@@ -282,68 +330,68 @@ let routes = Hornero::new(AppModule).routes().unwrap();
 let doc = hornero::openapi::document(&routes, &hornero::openapi::OpenApiConfig::new("Me", "1.0"));
 let doc = serde_json::to_value(&doc).unwrap();
 assert_eq!(doc["paths"]["/me"]["get"]["security"], serde_json::json!([{ "bearer": [] }]));
+assert_eq!(doc["paths"]["/me"]["get"]["responses"]["401"]["description"], "Missing or invalid token");
 assert!(doc["paths"]["/me/ping"]["get"]["security"].is_null());
+assert!(doc["paths"]["/me/ping"]["get"]["responses"]["401"].is_null());
 assert_eq!(doc["components"]["securitySchemes"]["bearer"]["bearerFormat"], "JWT");
 ```
 
+- 文件只看在那條路由上執行的 guard，也就是 `applies` 回傳 `true` 的路由。guard 在 `can_activate` 裡自己判斷 metadata 放行時，改用 `ApiSecurity::required(route)` 說明哪些路由需要它。
 - `scheme()` 回傳 scheme 的名稱與內容。名稱相同的 guard 共用一個 scheme。
 - 一條路由經過好幾個實作 `ApiSecurity` 的 guard 時，全部都是必要條件。
 - 自己驗證身分的 [`Extractor`](06-scopes.md#需要-provider-的-extractor) 也可以實作 `ApiSecurity`：handler 有這個參數的路由就會要求它的 scheme。
 - `scopes(route)` 回傳 OAuth2 / OpenID Connect 需要的 scope，預設沒有。
 - `SecurityScheme` 提供 `bearer()`、`bearer_jwt()`、`basic()`、`api_key_header(name)`、`api_key_query(name)`、`api_key_cookie(name)`；OAuth2 這類較複雜的 scheme，從 utoipa 的 `SecurityScheme` 轉換即可。
 
+guard 讀的路徑或 query 參數，實作 `ApiParams` 描述，見 [讀取路徑參數](05-request-pipeline.md#讀取路徑參數)：它守的每條路由都會用這些描述，handler 不必為了文件再取一次參數。沒有描述、handler 也沒取的路徑參數會記成字串，並產生 warning。
+
 guard 的 scheme 是 `#[derive(Injectable)]` 記錄下來的：開啟 `openapi` feature 時，derive 會在 [`Injectable::describe`](../api/hornero-core.md#trait-injectable) 裡檢查型別是否實作了 `ApiSecurity`。手寫 `Injectable` 的 guard 要自己呼叫 `hornero::openapi::describe_security::<Self>(meta)`，見 [API 參考](../api/hornero-openapi.md#describe_security)。
 
-## 錯誤回應：從 exception filter 推導
+## 錯誤回應：從 guard、extractor 與 filter 推導
 
-domain error 變成哪個狀態碼是 [exception filter](08-errors.md#domain-error) 決定的，所以文件也從 filter 推導。替 filter 實作 `ApiErrors`，它會被試到的每一條路由（handler 或 controller 上的 `#[filters]`、全域的 `Hornero::filter`、模組的 `AppFilter`）都會列出這些回應，body 是 `ProblemDetails`。不必在每個 handler 上重複 `#[api_response(404)]`：
+一條路由會回哪些錯誤，有四個來源，文件把它們合併：
+
+1. **路由自己的 `#[api_response]`**（handler 或 controller 上的）。
+2. **`#[raises(..)]`**：handler 宣告會拋出的錯誤，狀態碼與說明來自錯誤型別上的 [`#[status]`](08-errors.md#errorstatus狀態碼寫在錯誤型別上)。
+3. **`Valid<E>`** 的 422。
+4. **路由上的 guard、extractor 與 exception filter** 實作的 `ApiErrors`。guard 只算 `applies` 這條路由的；filter 算每一個會被試到的（handler、controller、全域）。
+
+同一個狀態碼有好幾個說明時，全部列出：「- No such category in the group」「- No such group, or you are not a member of it」。路由的 `#[api_response(.., replace)]` 讓推導出來的說明不列入：寫在 handler 上時只剩它，寫在 controller 上時保留 handler 自己寫的說明。
 
 ```rust
-use hornero::openapi::{ApiErrors, OpenApiConfig, document};
+use hornero::openapi::{ApiErrors, OpenApiConfig, document, warnings};
 use hornero::prelude::*;
 use hornero::RouteInfo;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error, ErrorStatus)]
 enum OrderError {
+    #[error("order {0} not found")]
+    #[status(404, description = "No order has this id")]
     Missing(u64),
+    #[error("order {0} is shipped")]
+    #[status(409, description = "The order has shipped")]
+    Shipped(u64),
 }
 
-impl std::fmt::Display for OrderError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OrderError::Missing(id) => write!(f, "order {id} does not exist"),
-        }
-    }
-}
-
-impl std::error::Error for OrderError {}
-
+/// 只讓 shop 1 的人進來。
 #[derive(Injectable)]
-struct OrderErrorFilter;
+struct ShopGuard;
 
-impl ExceptionFilter for OrderErrorFilter {
-    type Error = OrderError;
-
-    async fn catch(&self, err: &OrderError, _: &RouteContext) -> HttpError {
-        match err {
-            OrderError::Missing(id) => HttpError::not_found(format!("order {id} not found")),
-        }
+impl Guard for ShopGuard {
+    async fn can_activate(&self, _: &mut GuardContext<'_>) -> Result<(), HttpError> {
+        Ok(())
     }
 }
 
-impl ApiErrors for OrderErrorFilter {
-    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
-        // 只有用 id 查詢的路由會拋出 Missing
-        if route.path().ends_with("/{id}") {
-            vec![(404, "No order has this id")]
-        } else {
-            Vec::new()
-        }
+impl ApiErrors for ShopGuard {
+    fn responses(_: &RouteInfo) -> Vec<(u16, &'static str)> {
+        vec![(404, "No such shop")]
     }
 }
 
 #[controller("/orders")]
-#[filters(OrderErrorFilter)]
+#[guards(ShopGuard)]
+#[filters(StatusFilter<OrderError>)]
 struct OrderController;
 
 #[routes]
@@ -353,25 +401,32 @@ impl OrderController {
         "[]"
     }
 
-    #[get("/{id}")]
-    async fn find(&self, Path(id): Path<u64>) -> Result<String, HttpError> {
-        Err(OrderError::Missing(id))?
+    #[delete("/{id}")]
+    #[raises(OrderError::Missing, OrderError::Shipped)]
+    async fn cancel(&self, Path(id): Path<u64>) -> Result<StatusCode, HttpError> {
+        Err(OrderError::Shipped(id))?
     }
 }
 
 #[module(controllers = [OrderController])]
 struct AppModule;
 
-let doc = document(&Hornero::new(AppModule).routes().unwrap(), &OpenApiConfig::new("Orders", "1.0"));
-let doc = serde_json::to_value(&doc).unwrap();
-assert_eq!(doc["paths"]["/orders/{id}"]["get"]["responses"]["404"]["description"], "No order has this id");
-assert!(doc["paths"]["/orders"]["get"]["responses"]["404"].is_null());
+let routes = Hornero::new(AppModule).routes().unwrap();
+let config = OpenApiConfig::new("Orders", "1.0");
+assert!(warnings(&routes, &config).is_empty());
+let doc = serde_json::to_value(document(&routes, &config)).unwrap();
+let cancel = &doc["paths"]["/orders/{id}"]["delete"]["responses"];
+assert_eq!(cancel["404"]["description"], "- No order has this id\n- No such shop");
+assert_eq!(cancel["409"]["description"], "The order has shipped");
+let list = &doc["paths"]["/orders"]["get"]["responses"];
+assert_eq!(list["404"]["description"], "No such shop");
+assert!(list["409"].is_null());
 ```
 
-- 路由自己的 `#[api_response]`（handler 或 controller 上的）優先：同一個狀態碼以它為準。
-- 一條路由有好幾個 filter 列出同一個狀態碼時，以先被試到的為準（handler、controller、全域，見 [`RouteInfo::filters`](../api/hornero-core.md#routesrouteinfo-與-enhancerinfo)）。
-- hornero 不知道哪條路由會拋出 filter 的錯誤型別，所以每條會試到這個 filter 的路由都會呼叫 `responses(route)`，全域 filter 也一樣。依路由的路徑或 metadata 決定要列出哪些狀態碼，例如 404 列在每條路由，403 只列在有 `#[meta(OwnerOnly)]` 的路由；回傳空的清單就是這條路由什麼都不列。
-- 和 `ApiSecurity` 一樣由 `#[derive(Injectable)]` 記錄；手寫 `Injectable` 的 filter 呼叫 `hornero::openapi::describe_errors::<Self>(meta)`。
+- **`ApiErrors::responses(route)`** 依路由決定要列出什麼，例如 403 只列在有 `#[meta(OwnerOnly)]` 的路由；回傳空的清單就是這條路由什麼都不列。
+- **`#[raises]` 的錯誤要有 filter 轉換**：路由上沒有任何 filter 處理 `E` 時，它實際上會回 500，所以文件產生 warning，提示註冊 `AppFilter<StatusFilter<E>>`。
+- **手寫 `ExceptionFilter` 的錯誤**，hornero 不知道哪條路由會拋出它，所以每條會試到這個 filter 的路由都會呼叫它的 `responses(route)`，全域 filter 也一樣。錯誤型別能 derive `ErrorStatus` 時，用 `#[raises]` 比較精確。
+- 和 `ApiSecurity` 一樣由 `#[derive(Injectable)]` 記錄；手寫 `Injectable` 的 guard、extractor 或 filter 呼叫 `hornero::openapi::describe_errors::<Self>(meta)`。
 
 ## 推導不出來的時候
 

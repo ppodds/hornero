@@ -1,12 +1,11 @@
-use hornero::axum::http::header::{HeaderName, LOCATION};
 use hornero::prelude::*;
 use hornero_validation::Valid;
 use tower_sessions::Session;
 
 use super::dto::{Login, Register, User};
+use super::error::AuthError;
 use super::service::AuthService;
 use super::{CurrentUser, Public};
-use crate::API_PREFIX;
 
 /// `/auth`: accounts and sessions. Everything but `/me` is public.
 #[controller("/auth")]
@@ -27,15 +26,14 @@ impl AuthController {
         201,
         description = "The new user, logged in; `Location` is `/api/auth/me`"
     )]
-    #[api_response(409, description = "The username is taken, in any case")]
+    #[raises(AuthError::UsernameTaken)]
     async fn register(
         &self,
         session: Session,
         Valid(Json(input)): Valid<Json<Register>>,
-    ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<User>), HttpError> {
+    ) -> Result<Created<User>, HttpError> {
         let user = self.auth.register(input, &session).await?;
-        let location = [(LOCATION, format!("{API_PREFIX}/auth/me"))];
-        Ok((StatusCode::CREATED, location, Json(user)))
+        Ok(Created::at("/auth/me", user))
     }
 
     /// Logs in.
@@ -44,10 +42,7 @@ impl AuthController {
     #[post("/login")]
     #[meta(Public)]
     #[api_response(200, description = "The user; the response sets the session cookie")]
-    #[api_response(
-        401,
-        description = "The username or the password is wrong; which one is not said"
-    )]
+    #[raises(AuthError::InvalidCredentials)]
     async fn login(
         &self,
         session: Session,
@@ -71,7 +66,7 @@ impl AuthController {
     ///
     /// What the front end asks first, to know whether to show the login page.
     #[get("/me")]
-    async fn me(&self, CurrentUser(user): CurrentUser) -> Json<User> {
-        Json(user)
+    async fn me(&self, user: CurrentUser) -> Json<User> {
+        Json(user.into_inner())
     }
 }

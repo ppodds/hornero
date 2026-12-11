@@ -104,15 +104,15 @@ API 的慣例（Swagger UI 的首頁也有寫）：
 | 路徑、path / query 參數、request body、200 回應 | handler 簽名：`Path<(i32, i32)>`、`Valid<Query<TransactionQuery>>`、`Valid<Json<CreateTransaction>>`、`Json<T>` |
 | summary 與 description | handler 的 doc comment |
 | schema 與欄位說明、限制 | DTO 與 entity 上的 `#[derive(ToSchema)]`、`IntoParams`、doc comment 與 `#[schema(...)]` |
-| 422 | `Valid<..>` 參數 |
-| 401 與 `session` 安全性方案 | `SessionGuard` 實作的 `ApiSecurity`，只套用在不是 `Public` 的路由 |
-| 群組路由的 404、owner 限定路由的 403 | `AccessErrorFilter` 實作的 `ApiErrors`：404 列在路徑含 `{group_id}` 的路由，403 列在有 `#[meta(OwnerOnly)]` 的路由 |
-| 各資源的 404 | 各模組 error filter 的 `ApiErrors` |
-| 201、204、409，以及其他 403 | handler 上的 `#[api_response]` |
+| 422 與 `ValidationProblem` schema | `Valid<..>` 參數 |
+| 201、它的 body 與 `Location` header | 回傳型別 `Created<T>`；handler 用 `Created::child(id, body)` 回應，`Location` 由路由算出 |
+| 401 與 `session` 安全性方案 | `SessionGuard` 實作的 `ApiSecurity` 與 `ApiErrors`；它的 `applies` 排除 `Public` 路由，所以公開的路由沒有鎖頭也沒有 401 |
+| 群組路由的 `{group_id}`、404，與 owner 限定路由的 403 | `GroupGuard` 實作的 `ApiParams` 與 `ApiErrors`，跟著 guard 出現在它守的每個路由 |
+| 各路由會回的 403、404、409、422 | handler 上的 `#[raises(GroupError::NotOwner, ..)]`：狀態碼與說明來自 error enum 上的 `#[status(..)]`，同一個狀態碼的多個原因會列在一起 |
+| 204 與其他回應說明 | handler 上的 `#[api_response]` |
 | tag 與 API 說明 | `apps/backend/src/openapi.rs` 的 `OpenApiConfig` |
-| 201 的 `Location` header | `apps/backend/src/openapi.rs` 用 `OpenApiConfig::modify` 補上，這是簽名說不出來的 |
 
-`apps/backend/tests/api/platform.rs` 的 `every_route_is_fully_documented` 確認沒有推導不出來的地方。201 handler 的回傳型別直接寫出 `(StatusCode, [(HeaderName, String); 1], Json<T>)`，因為 hornero 是從簽名的語法推導 body。用 `type` 別名包起來就看不到 `Json<T>`，這條測試會因為 warning 而失敗。
+`apps/backend/tests/api/platform.rs` 的 `every_route_is_fully_documented` 確認沒有推導不出來的地方，例如 `#[raises]` 列出的 error 沒有 filter 處理時，文件會產生 warning，這條測試就會失敗。
 
 ## 前端型別與文件保持同步
 
@@ -142,8 +142,8 @@ examples/ledger
     │   │   ├── app.rs          根模組：設定、資料庫、OpenApiModule 與功能模組
     │   │   ├── migration/      sea-orm-migration 的 migration，啟動時套用
     │   │   ├── entity/         SeaORM entity：users、groups、成員、邀請、分類、收支、份額、結算、轉帳
-    │   │   ├── auth/           /auth：密碼雜湊、session（tower-sessions）、全域的 SessionGuard、CurrentUser
-    │   │   ├── access/         GroupGuard：成員檢查與 404／403 政策、Membership
+    │   │   ├── auth/           /auth：密碼雜湊、session（tower-sessions）、全域的 SessionGuard 與它證明的 CurrentUser
+    │   │   ├── access/         GroupGuard：成員檢查與 404／403 政策，以及它證明的 GroupMember
     │   │   ├── balance/        餘額計算與 revision，給群組、收支、結算共用
     │   │   ├── group/          /groups、成員、邀請
     │   │   ├── category/       /groups/{group_id}/categories
@@ -151,8 +151,8 @@ examples/ledger
     │   │   ├── settlement/     餘額、結算方案、結算紀錄，以及最少轉帳的純函式 plan.rs
     │   │   ├── report/         /groups/{group_id}/reports，以及 YYYY-MM 的 Month 型別
     │   │   ├── secret.rs       隨機 token 與 SHA-256
-    │   │   ├── common.rs       共用的驗證規則與欄位錯誤
-    │   │   └── openapi.rs      文件的標題、說明、tag 與 Location header
+    │   │   ├── common.rs       共用的驗證規則
+    │   │   └── openapi.rs      文件的標題、說明與 tag
     │   └── tests/api/          API 整合測試，每個測試用自己的 in-memory SQLite
     └── frontend                Nuxt 4 前端
         ├── nuxt.config.ts      SPA 模式、Tailwind、/api 代理
@@ -174,15 +174,16 @@ examples/ledger
 ## 值得一看的地方
 
 - **預設需要登入。** `SessionGuard` 以 `AppGuard` 註冊成全域 guard，只有標了 `#[meta(Public)]` 的三個路由例外。整合測試會走過所有路由，確認公開的恰好是這三個。
-- **guard 讀 path 參數。** guard 在路由比對之後才執行，所以 `GroupGuard` 拿得到 `{group_id}`，查詢成員資格後把 `Membership` 放進 request。handler 拿到 `Membership` 參數，就代表 guard 檢查過了。`AccessModule` 獨立成一個模組，因為分類需要這個 guard，而群組又需要分類，兩者不能互相 import。
+- **guard 證明的事，handler 直接拿來用。** `SessionGuard` 與 `GroupGuard` 是 `ProofGuard`：檢查通過時回傳它證明的東西（登入的使用者、群組的成員資格），handler 以 `CurrentUser`（`Guarded<SessionGuard>`）與 `GroupMember`（`Guarded<GroupGuard>`）參數取得。啟動時會檢查每個拿這些參數的路由確實跑了對應的 guard，`GroupGuard` 也宣告它需要 `SessionGuard` 先跑，所以漏掛 guard 是啟動錯誤，不是執行時的 500。
+- **guard 讀 path 參數。** guard 在路由比對之後才執行，所以 `GroupGuard` 拿得到 `{group_id}`，handler 從 `me.group_id` 取用，不必為了文件再抽一次。`AccessModule` 獨立成一個模組，因為分類需要這個 guard，而群組又需要分類，兩者不能互相 import。
 - **沒有循環的模組圖。** 共用的部分放在下層：`AccessModule`（誰能碰群組）與 `BalanceModule`（餘額與 revision）。`AuthModule` import `GroupModule`，在註冊的同一個資料庫交易裡建立「我的帳本」。
 - **revision 同時是鎖。** 每個會改變餘額的寫入，第一個語句都是 `UPDATE groups SET revision = revision + 1`。SQLite 因此一開始就取得寫入鎖，同一個群組的寫入會一個接一個執行。確認結算時加上 `WHERE revision = ?`，就是樂觀鎖。
 - **退出、刪除與結算一致。** 有欠款的人不能退出或被移除，所以退出的人餘額一定是 0。牽涉到已退出成員的紀錄與結算不能再修改或復原，因為那會讓不在群組裡的人重新有餘額。
 - **資料庫約束是唯一的真相。** 使用者名稱、同群組同類型的分類名稱是 unique key，刪除還有紀錄的分類會違反 foreign key。service 不先查再寫，而是把 `DbErr::sql_err()` 分類成 domain error。
-- **domain error 與 HTTP 分開。** service 回傳各模組的 error，filter 決定狀態碼；共用的 401、404、403 由 `AppFilter` 處理。沒有 filter 的 `DbErr` 一律是不透露細節的 500。
+- **domain error 與 HTTP 分開。** service 回傳各模組的 error（用 thiserror 寫），enum 上的 `#[derive(ErrorStatus)]` 與每個 variant 的 `#[status(..)]` 決定狀態碼，各模組以 `AppFilter<StatusFilter<..>>` 註冊。5xx 只回 "internal server error"，原因留在 log 裡；沒有 filter 的 `DbErr` 一律是不透露細節的 500。service 找到的欄位錯誤（例如付款人不是成員）用 hornero 的 `FieldError`，和 `garde` 的驗證錯誤是同一個形狀。
 - **密碼與 session。** Argon2id 雜湊在 `spawn_blocking` 裡執行，不卡住 async runtime。帳號不存在時也會驗證一個假的雜湊，所以從回應時間看不出帳號是否存在。
 - **session 直接用 axum 生態系的套件。** hornero 不包裝 axum，所以 session 用 [tower-sessions](https://docs.rs/tower-sessions)：它讀寫 cookie，把 `Session` 放進每個 request；資料由 tower-sessions-sqlx-store 存在同一個 SQLite 的 `tower_sessions` 表，和 SeaORM 共用連線池。
-  - **掛載方式**：tower layer 要在應用建立前交給 `Hornero::layer`，但 store 需要 DI 建立的連線池。所以 `auth/session.rs` 的 `Sessions` 是一個 provider，也是全域的 DI middleware（`AppMiddleware<Sessions>`），在 `handle` 裡把 layer 包在 axum 的 `Next` 外面，因為 `Next` 本身就是 tower service。
+  - **掛載方式**：store 需要 DI 建立的連線池，所以 `auth/session.rs` 的 `Sessions` 是一個 provider，並實作 `LayerProvider`，以 `AppLayer<Sessions>` 註冊：應用建立時向它要 `SessionManagerLayer`，套在每個路由外面。layer 自己存檔失敗時的空白 500 也會被 hornero 轉成 problem document。
   - **用法**：handler 直接把 `tower_sessions::Session` 當參數，`SessionGuard` 也用同一個 extractor 讀它。
   - **取捨**：store 直接用 session id 當資料表的 key，所以資料庫外洩時，未過期的 session 可以直接拿來用。
 

@@ -30,15 +30,14 @@ use crate::lifecycle::{ErasedLifecycle, Hook, Shutdown};
 use crate::util::BoxError;
 use crate::web::cancel::{self, Cancellable};
 use crate::web::chain::RouteChain;
-use crate::web::enhancer::{self, EnhancerKind, EnhancerRef};
+use crate::web::enhancer::{self, EnhancerRef, ErasedLayer};
 use crate::web::extractor::{Extractor, RouteExtractors};
-use crate::web::filter::ExceptionFilter;
-use crate::web::guard::Guard;
-use crate::web::interceptor::Interceptor;
+use crate::web::filter::{ErasedFilter, ExceptionFilter};
+use crate::web::guard::{ErasedGuard, FixedProof, Guard, ProofGuard};
+use crate::web::interceptor::{ErasedInterceptor, Interceptor};
 use crate::web::middleware::Middleware;
 use crate::web::pipeline;
 use crate::web::renderer::{self, ErrorRenderer, ProblemJson, SharedRenderer};
-use crate::web::route::RouteContext;
 use crate::web::routes::Routes;
 
 /// The application builder: a root module plus global enhancers, layers and overrides.
@@ -179,10 +178,21 @@ impl Hornero {
         self
     }
 
-    /// Replaces every use of the guard `G` with `guard`, which may be any [`Guard`].
+    /// Replaces every use of the guard `G` with `guard`, which may be any [`Guard`]. The routes `G`
+    /// runs on stay the same: [`Guard::applies`] is `G`'s.
+    ///
+    /// When `G` is a [`ProofGuard`] that handlers take as [`Guarded<G>`](crate::Guarded), `guard`
+    /// does not provide its proof; use [`override_proof`](Self::override_proof) instead.
     pub fn override_guard<G: 'static>(mut self, guard: impl Guard) -> Self {
         self.overrides.push(enhancer::guard_override::<G>(guard));
         self
+    }
+
+    /// Replaces every use of the [`ProofGuard`] `G` with a guard that lets every request through
+    /// with `proof`, for handlers taking [`Guarded<G>`](crate::Guarded) and guards reading it with
+    /// [`GuardContext::proof`](crate::GuardContext::proof).
+    pub fn override_proof<G: ProofGuard>(self, proof: G::Proof) -> Self {
+        self.override_guard::<G>(FixedProof::<G>::new(proof))
     }
 
     /// Replaces every use of the interceptor `I` with `interceptor`, which may be any [`Interceptor`].
@@ -726,79 +736,30 @@ fn assemble(
     layers: Vec<LayerFn>,
     prefix: &str,
 ) -> Router {
-    let root = graph.root;
     let mut app = Router::new();
     // Routers mounted at `/`, whose fallbacks become the application's.
     let mut root_mounts = Vec::new();
 
-    // Global enhancers: the ones registered on `Hornero` (resolved in the root module), then the
-    // ones modules declare with `AppGuard<G>` and friends (resolved where they are declared).
-    let globals = |refs: &[EnhancerRef], kind: EnhancerKind| -> Vec<(usize, EnhancerRef)> {
-        tagged(root, refs)
-            .chain(
-                graph
-                    .app_enhancers
-                    .iter()
-                    .filter(|(_, e)| e.kind == kind)
-                    .cloned(),
-            )
-            .collect()
-    };
-    let global_guards = globals(&global.guards, EnhancerKind::Guard);
-    let global_interceptors = globals(&global.interceptors, EnhancerKind::Interceptor);
-    let global_filters = globals(&global.filters, EnhancerKind::Filter);
-    let global_middlewares = globals(&global.middlewares, EnhancerKind::Middleware);
+    let globals = graph.globals(global);
     let renderer = rt.map(|rt| app_renderer(graph, rt, global));
 
     for module in 0..graph.modules.len() {
         let controllers = std::mem::take(&mut graph.modules[module].controllers);
         let mut router = Router::new();
 
-        for (node, controller) in controllers {
-            for route in controller.routes {
-                let path = join_paths(&[prefix, &controller.prefix, &route.path]);
+        for (node, mut controller) in controllers {
+            for route in std::mem::take(&mut controller.routes) {
+                let plan = globals.plan(module, prefix, &controller, &route);
+                let path = plan.ctx.path.clone();
                 let filter = route
                     .filter
                     .expect("unsupported methods are rejected by check_routes");
                 let method_router = match rt {
                     Some(rt) => {
-                        let mut meta = controller.meta.clone();
-                        meta.extend(&route.meta);
-                        let ctx = RouteContext {
-                            controller: controller.name.clone(),
-                            handler: route.name,
-                            method: route.method.clone(),
-                            path: path.clone(),
-                            meta,
-                        };
-
-                        let guards = slot_instances::<dyn crate::web::guard::ErasedGuard>(
-                            graph,
-                            rt,
-                            global_guards
-                                .iter()
-                                .cloned()
-                                .chain(tagged(module, &controller.guards))
-                                .chain(tagged(module, &route.guards)),
-                        );
+                        let guards = slot_instances::<dyn ErasedGuard>(graph, rt, plan.guards);
                         let interceptors =
-                            slot_instances::<dyn crate::web::interceptor::ErasedInterceptor>(
-                                graph,
-                                rt,
-                                global_interceptors
-                                    .iter()
-                                    .cloned()
-                                    .chain(tagged(module, &controller.interceptors))
-                                    .chain(tagged(module, &route.interceptors)),
-                            );
-                        // Most specific first; the first filter for the error's type maps it.
-                        let filters = slot_instances::<dyn crate::web::filter::ErasedFilter>(
-                            graph,
-                            rt,
-                            tagged(module, &route.filters)
-                                .chain(tagged(module, &controller.filters))
-                                .chain(global_filters.iter().cloned()),
-                        );
+                            slot_instances::<dyn ErasedInterceptor>(graph, rt, plan.interceptors);
+                        let filters = slot_instances::<dyn ErasedFilter>(graph, rt, plan.filters);
 
                         let extractors: Vec<(Key, Instance)> = route
                             .extractors
@@ -810,11 +771,12 @@ fn assemble(
                             .collect();
 
                         let chain = RouteChain {
-                            ctx,
+                            ctx: plan.ctx,
                             guards,
                             interceptors,
                             filters,
                             renderer: renderer.clone().expect("built with a runtime"),
+                            prefix: prefix.into(),
                             endpoint: (route.build)(
                                 singleton(rt, node),
                                 &RouteExtractors::new(extractors),
@@ -877,10 +839,15 @@ fn assemble(
         move |panic: Box<dyn Any + Send + 'static>| panic_response(&*panics, panic),
     ));
     // Likewise for the 503 of a request `serve` cancels at the shutdown timeout.
-    app = cancel::answer_cancelled(app, renderer);
-    app = apply_layers(app, layers, slot_instances(graph, rt, global_middlewares));
-    // Outermost, so every 5xx is logged exactly once.
-    pipeline::log_server_errors(app)
+    app = cancel::answer_cancelled(app, renderer.clone());
+    // `AppLayer`s inside `Hornero::layer`s, the first declared outermost.
+    let app_layers = slot_instances::<dyn ErasedLayer>(graph, rt, globals.layers);
+    for layer in app_layers.into_iter().rev() {
+        app = layer.apply(app);
+    }
+    app = apply_layers(app, layers, slot_instances(graph, rt, globals.middlewares));
+    // Outermost, so every bare error is rendered and every 5xx logged exactly once.
+    pipeline::finish(app, renderer)
 }
 
 fn tagged(module: usize, refs: &[EnhancerRef]) -> impl Iterator<Item = (usize, EnhancerRef)> + '_ {

@@ -1,5 +1,6 @@
-//! The axum layers around routes: 405 and 404 answers, DI middleware and the 5xx log. A route's
-//! own guards, interceptors and filters run in [`chain`](super::chain).
+//! The axum layers around routes: 405 and 404 answers, DI middleware, and the outermost layer that
+//! renders bare errors and logs 5xx. A route's own guards, interceptors and filters run in
+//! [`chain`](super::chain).
 
 use std::sync::Arc;
 
@@ -11,18 +12,37 @@ use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 
+use super::created;
 use super::middleware::ErasedMiddleware;
 use super::renderer::{self, SharedRenderer};
 use crate::error::{ErrorExtension, HttpError};
 
-/// Whether `response` is axum's own answer with `status`: no body, no content type and no
-/// [`HttpError`] behind it. A handler or fallback that answers with a body or an error keeps it.
+/// Whether `response` is a bare answer with `status`, such as axum's own 404 and 405: no body, no
+/// content type and no [`HttpError`] behind it. A handler or fallback that answers with a body or
+/// an error keeps it.
 fn is_bare(response: &Response, status: StatusCode) -> bool {
-    response.status() == status
+    response.status() == status && is_bare_error(response)
+}
+
+/// Whether `response` is an error status with nothing behind it: no body, no content type and no
+/// [`HttpError`].
+fn is_bare_error(response: &Response) -> bool {
+    (response.status().is_client_error() || response.status().is_server_error())
         && response.body().is_end_stream()
         && !response.headers().contains_key(header::CONTENT_TYPE)
         && response.extensions().get::<ErrorExtension>().is_none()
 }
+
+/// Marks a bare error status a controller route answered with (a handler returning
+/// `StatusCode::CONFLICT`, say), so [`finish`] leaves it alone: it was the route's choice.
+pub(crate) fn mark_routed(response: &mut Response) {
+    if is_bare_error(response) {
+        response.extensions_mut().insert(Routed);
+    }
+}
+
+#[derive(Clone)]
+struct Routed;
 
 /// Renders axum's bare 405 with the application's renderer.
 ///
@@ -74,17 +94,40 @@ pub(crate) fn root_fallback(root_mounts: Vec<Router>, renderer: SharedRenderer) 
     }))
 }
 
-/// Logs the `HttpError` behind every response that is still 5xx once filters have run. Sits
-/// outside everything else (panics included), so each error is logged at most once.
-pub(crate) fn log_server_errors(router: Router) -> Router {
-    router.layer(from_fn(|req: Request, next: Next| async move {
-        let response = next.run(req).await;
-        if response.status().is_server_error()
-            && let Some(ErrorExtension(err)) = response.extensions().get::<ErrorExtension>()
-        {
-            err.log();
+/// The outermost layer, around every other (panics included):
+///
+/// * renders, with the application's renderer, a bare error status that a tower layer or a
+///   middleware answered with (a session store that failed, a timeout), so every error the
+///   client gets is in the application's format; headers it set stay;
+/// * warns about a [`Created`](crate::Created) whose location nothing resolved, because it was
+///   not the answer of a controller handler;
+/// * logs the `HttpError` behind every response that is still 5xx, exactly once.
+pub(crate) fn finish(router: Router, renderer: SharedRenderer) -> Router {
+    router.layer(from_fn(move |req: Request, next: Next| {
+        let renderer = renderer.clone();
+        async move {
+            let mut response = next.run(req).await;
+            if created::take_unresolved(&mut response) {
+                tracing::warn!(
+                    "a `Created` answer with a location relative to the route (`Created::child` or `Created::at`) was not the answer of a controller handler, so it has no `Location` header; use `Created::new`"
+                );
+            }
+            if is_bare_error(&response) && response.extensions().get::<Routed>().is_none() {
+                let status = response.status();
+                let message = status
+                    .canonical_reason()
+                    .map_or_else(|| "error".to_owned(), str::to_lowercase);
+                let (parts, _) = response.into_parts();
+                let err = HttpError::new(status, message).with_response_headers(parts.headers);
+                response = renderer::respond(&*renderer, err, None);
+            }
+            if response.status().is_server_error()
+                && let Some(ErrorExtension(err)) = response.extensions().get::<ErrorExtension>()
+            {
+                err.log();
+            }
+            response
         }
-        response
     }))
 }
 

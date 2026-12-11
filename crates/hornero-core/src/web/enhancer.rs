@@ -5,17 +5,24 @@
 //! module like Nest does) and stores it as `Arc<dyn ErasedGuard>`. Tests can override the slot
 //! with any other `Guard` implementation without touching `AuthGuard`'s dependencies.
 
-use std::any::type_name;
+use std::any::{TypeId, type_name};
+use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use axum::Router;
+use axum::extract::Request;
+use axum::response::IntoResponse;
+use axum::routing::Route;
+use tower::{Layer, Service};
+
 use super::extractor::{ErasedExtractor, Extractor};
 use super::filter::{ErasedFilter, ExceptionFilter};
-use super::guard::{ErasedGuard, Guard};
+use super::guard::{ErasedGuard, Guard, RequiredGuard, requirements};
 use super::interceptor::{ErasedInterceptor, Interceptor};
 use super::middleware::{ErasedMiddleware, Middleware};
 use super::renderer::ErrorRenderer;
-use super::route::Metadata;
+use super::route::{Metadata, RouteContext};
 use super::routes::EnhancerInfo;
 use crate::di::injectable::Injectable;
 use crate::di::key::Key;
@@ -30,6 +37,7 @@ pub(crate) enum EnhancerKind {
     Middleware,
     Extractor,
     Renderer,
+    Layer,
 }
 
 impl EnhancerKind {
@@ -41,6 +49,7 @@ impl EnhancerKind {
             EnhancerKind::Middleware => "middleware",
             EnhancerKind::Extractor => "extractor",
             EnhancerKind::Renderer => "error renderer",
+            EnhancerKind::Layer => "layer",
         }
     }
 }
@@ -78,12 +87,77 @@ pub struct AppFilter<F>(PhantomData<fn() -> F>);
 /// modules outside the modules importing them.
 pub struct AppMiddleware<M>(PhantomData<fn() -> M>);
 
+/// Registers the tower layer `P` builds around the whole application, from inside a module, for
+/// a layer that needs providers: a session layer over a store that needs the connection pool, say.
+///
+/// ```ignore
+/// impl LayerProvider for Sessions {
+///     type Layer = SessionManagerLayer<SqliteStore>;
+///
+///     fn layer(&self) -> Self::Layer {
+///         SessionManagerLayer::new(self.store.clone())
+///     }
+/// }
+///
+/// #[module(providers = [Sessions, AppLayer<Sessions>])]
+/// pub struct AuthModule;
+/// ```
+///
+/// `P` is resolved in the declaring module, like [`AppMiddleware`], and its layer is built once,
+/// when the application is assembled. These layers are tower layers like
+/// [`Hornero::layer`](crate::Hornero::layer)'s and sit just inside them, imported modules' outside
+/// the modules importing them; DI middleware sits outside both.
+pub struct AppLayer<P>(PhantomData<fn() -> P>);
+
+/// A provider that builds a tower layer once its dependencies exist, registered with
+/// [`AppLayer<P>`].
+///
+/// The bounds on [`Layer`](Self::Layer) are the ones axum's `Router::layer` has. A layer whose
+/// service fails, or answers a bare error status, has the error rendered by the application's
+/// renderer.
+pub trait LayerProvider: Send + Sync + 'static {
+    /// The layer.
+    type Layer: Layer<
+            Route,
+            Service: Service<
+                Request,
+                Response: IntoResponse + 'static,
+                Error: Into<Infallible> + 'static,
+                Future: Send + 'static,
+            > + Clone
+                         + Send
+                         + Sync
+                         + 'static,
+        > + Clone
+        + Send
+        + Sync
+        + 'static;
+
+    /// Builds the layer; called once.
+    fn layer(&self) -> Self::Layer;
+}
+
+/// A layer built by a [`LayerProvider`], ready to wrap the application.
+pub(crate) trait ErasedLayer: Send + Sync {
+    fn apply(&self, router: Router) -> Router;
+}
+
+/// The slot of `AppLayer<P>`: `P`, whose layer is built when assembly applies it.
+struct LayerOf<P>(Arc<P>);
+
+impl<P: LayerProvider> ErasedLayer for LayerOf<P> {
+    fn apply(&self, router: Router) -> Router {
+        router.layer(self.0.layer())
+    }
+}
+
 pub(crate) struct GuardSlot<G>(PhantomData<fn() -> G>);
 pub(crate) struct InterceptorSlot<I>(PhantomData<fn() -> I>);
 pub(crate) struct FilterSlot<F>(PhantomData<fn() -> F>);
 pub(crate) struct MiddlewareSlot<M>(PhantomData<fn() -> M>);
 pub(crate) struct ExtractorSlot<E>(PhantomData<fn() -> E>);
 pub(crate) struct RendererSlot<R>(PhantomData<fn() -> R>);
+pub(crate) struct LayerSlot<P>(PhantomData<fn() -> P>);
 
 /// The key of the slot `S` for the enhancer `E`, named after `E` in diagnostics (an unused
 /// `override_guard::<E>()` reports `E`, not the slot type).
@@ -93,6 +167,10 @@ fn slot_key<S: 'static, E: 'static>() -> Key {
 
 pub(crate) fn extractor_slot_key<E: 'static>() -> Key {
     slot_key::<ExtractorSlot<E>, E>()
+}
+
+fn every_route(_: &RouteContext) -> bool {
+    true
 }
 
 /// A reference to an enhancer type, resolved into a slot node during bootstrap.
@@ -108,6 +186,12 @@ pub(crate) struct EnhancerRef {
     pub(crate) make_target: fn() -> ProviderDef,
     /// The enhancer type's [`Injectable::describe`], for the route table.
     describe: fn(&mut Metadata),
+    /// [`Guard::applies`]; every route for the other kinds.
+    pub(crate) applies: fn(&RouteContext) -> bool,
+    /// [`Guard::requires`]; nothing for the other kinds.
+    pub(crate) requires: fn() -> Vec<RequiredGuard>,
+    /// The error type of an exception filter.
+    error_type: Option<TypeId>,
 }
 
 impl EnhancerRef {
@@ -123,6 +207,7 @@ impl EnhancerRef {
         EnhancerInfo {
             name: self.name.clone(),
             type_id: self.target_key.type_id(),
+            error_type: self.error_type,
             meta,
         }
     }
@@ -143,6 +228,9 @@ impl EnhancerRef {
             },
             make_target: ProviderDef::injectable::<G>,
             describe: <G as Injectable>::describe,
+            applies: <G as Guard>::applies,
+            requires: requirements::<G>,
+            error_type: None,
         }
     }
 
@@ -162,6 +250,9 @@ impl EnhancerRef {
             },
             make_target: ProviderDef::injectable::<I>,
             describe: <I as Injectable>::describe,
+            applies: every_route,
+            requires: Vec::new,
+            error_type: None,
         }
     }
 
@@ -181,6 +272,9 @@ impl EnhancerRef {
             },
             make_target: ProviderDef::injectable::<F>,
             describe: <F as Injectable>::describe,
+            applies: every_route,
+            requires: Vec::new,
+            error_type: Some(TypeId::of::<F::Error>()),
         }
     }
 
@@ -200,6 +294,9 @@ impl EnhancerRef {
             },
             make_target: ProviderDef::injectable::<M>,
             describe: <M as Injectable>::describe,
+            applies: every_route,
+            requires: Vec::new,
+            error_type: None,
         }
     }
 
@@ -222,6 +319,9 @@ impl EnhancerRef {
             },
             make_target: ProviderDef::injectable::<E>,
             describe: <E as Injectable>::describe,
+            applies: every_route,
+            requires: Vec::new,
+            error_type: None,
         }
     }
 
@@ -241,6 +341,33 @@ impl EnhancerRef {
             },
             make_target: ProviderDef::injectable::<R>,
             describe: <R as Injectable>::describe,
+            applies: every_route,
+            requires: Vec::new,
+            error_type: None,
+        }
+    }
+}
+
+impl EnhancerRef {
+    pub(crate) fn layer<P: LayerProvider + Injectable>() -> Self {
+        Self {
+            kind: EnhancerKind::Layer,
+            name: short_type_name(type_name::<P>()),
+            token: "AppLayer",
+            slot_key: slot_key::<LayerSlot<P>, P>(),
+            target_key: Key::of::<P>(),
+            make_slot: || {
+                ProviderDef::from_fn::<dyn ErasedLayer, _, _>(vec![Key::of::<P>()], |r| {
+                    let provider = r.get::<P>();
+                    async move { Ok(Arc::new(LayerOf(provider?)) as Arc<dyn ErasedLayer>) }
+                })
+                .with_key(slot_key::<LayerSlot<P>, P>())
+            },
+            make_target: ProviderDef::injectable::<P>,
+            describe: <P as Injectable>::describe,
+            applies: every_route,
+            requires: Vec::new,
+            error_type: None,
         }
     }
 }

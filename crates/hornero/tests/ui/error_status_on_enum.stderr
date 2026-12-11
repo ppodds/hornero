@@ -1,0 +1,5 @@
+error: an enum's statuses are written on its variants: move `#[status(..)]` to each of them
+ --> tests/ui/error_status_on_enum.rs:5:1
+  |
+5 | #[status(404)]
+  | ^^^^^^^^^^^^^^
