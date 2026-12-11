@@ -1,6 +1,7 @@
 use chrono::NaiveDate;
 use garde::Validate;
 use hornero::openapi::{IntoParams, ToSchema};
+use hornero_validation::ValidationDoc;
 use serde::{Deserialize, Serialize};
 
 use super::month::Month;
@@ -12,7 +13,7 @@ use crate::entity::category::Category;
 pub const MAX_MONTHS: u32 = 120;
 
 /// A period, both ends inclusive and optional: without them it is all time.
-#[derive(Deserialize, Validate, IntoParams)]
+#[derive(Deserialize, Validate, IntoParams, ValidationDoc)]
 #[into_params(parameter_in = Query)]
 pub struct ReportRange {
     /// The first day counted.
@@ -24,7 +25,7 @@ pub struct ReportRange {
 }
 
 /// A period and, optionally, one side of the ledger.
-#[derive(Deserialize, Validate, IntoParams)]
+#[derive(Deserialize, Validate, IntoParams, ValidationDoc)]
 #[into_params(parameter_in = Query)]
 pub struct CategoryReportQuery {
     /// The first day counted.
@@ -49,7 +50,7 @@ fn months_from(from: &Month) -> impl FnOnce(&Month, &()) -> garde::Result + '_ {
 }
 
 /// A range of months, both ends inclusive.
-#[derive(Deserialize, Validate, IntoParams)]
+#[derive(Deserialize, Validate, IntoParams, ValidationDoc)]
 #[into_params(parameter_in = Query)]
 pub struct MonthlyQuery {
     /// The first month, `YYYY-MM`.

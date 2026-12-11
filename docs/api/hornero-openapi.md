@@ -137,12 +137,16 @@ pub fn warnings(routes: &Routes, config: &OpenApiConfig) -> Vec<String>;
 - 兩個不同的 schema 使用同一個名稱：保留第一個，另一個用 utoipa 的 `#[schema(as = ...)]` 改名。
 - 文件引用了不存在的 schema（例如 `IntoParams` 型別的欄位引用了別的型別）：用 `OpenApiConfig::schema` 補上。
 - 自訂的 HTTP method：OpenAPI 無法描述，路由不列入。
+- 路徑參數沒有任何描述：handler 沒有取它，路由上的 guard 與 extractor 也沒有以 [`ApiParams`](#trait-apiparams) 描述它，只能記成字串。
+- `#[raises(E)]` 的 `E` 在路由上沒有 exception filter 轉換：它實際上會回 500，提示註冊 `AppFilter<StatusFilter<E>>`。
+- hornero-validation 的 `ValidationDoc` 遇到寫不進文件的規則（以 byte 計算的字串長度、套在 `$ref` 上的規則、schema 不是有 properties 的 object），或與 `#[schema]` 寫的值不同的規則。
 
 產生的文件：
 
 - `openapi` 是 `3.1.0`；路徑依路由表的順序排列，axum 的 `{*rest}` 寫成 `{rest}`。
 - `operationId` 是 `{controller}_{handler}`；預設的 tag 是 controller 名稱去掉 `Controller`。
-- 錯誤回應的 body 是 `components.schemas.ProblemDetails`，對應 `HttpError` 的 problem+json 格式，content type 是 `application/problem+json`。應用以 `Hornero::error_renderer::<R>()` 換掉格式時，文件不會跟著改，請用 `OpenApiConfig::modify` 改寫。
+- 錯誤回應的 body 是 `components.schemas.ProblemDetails`，對應 `HttpError` 的 problem+json 格式，content type 是 `application/problem+json`。422 一定列出欄位錯誤時是 `ValidationProblem`：同樣的欄位，加上必填的 `errors`，它是 `FieldError`（`path`、`message`）的陣列。「一定」指這個 422 只來自 `Valid<E>` 與 `#[status(422, details)]` 的 variant；`#[status(422)]`、guard 或 filter 的 `ApiErrors` 也列出 422 時，它可能沒有 `errors`，所以是 `ProblemDetails`。路由自己的 `#[api_response(422, body = ..)]` 優先。
+- 回傳 `Created<T>` 的 handler，成功回應是 201，帶有 `Location` header。應用以 `Hornero::error_renderer::<R>()` 換掉格式時，文件不會跟著改，請用 `OpenApiConfig::modify` 改寫。
 
 ---
 
@@ -161,7 +165,7 @@ pub trait ApiSecurity {
 | 方法 | 說明 |
 |---|---|
 | `scheme()` | scheme 在 `components.securitySchemes` 中的名稱與內容；名稱相同的 guard 共用一個 scheme |
-| `required(route)` | 這條路由是否需要這個 scheme，預設都需要。讓它和 `can_activate` 的判斷一致，例如略過 `#[meta(Public)]` 的路由 |
+| `required(route)` | 這條路由是否需要這個 scheme，預設都需要。guard 用 `applies` 排除的路由本來就不列入；只在 guard 自己於 `can_activate` 裡放行某些路由時才需要它 |
 | `scopes(route)` | 這條路由需要的 OAuth2 / OpenID Connect scope，預設沒有 |
 
 開啟 `openapi` feature 時，`#[derive(Injectable)]` 與 `#[injectable]` 會記錄實作了 `ApiSecurity` 的型別的 scheme；手寫的 `Injectable` 用 [`describe_security`](#describe_security)。
@@ -268,19 +272,24 @@ pub trait ApiErrors {
 }
 ```
 
-讓 exception filter 在文件中宣告它產生的錯誤回應：domain error 變成的狀態碼只寫在 filter 上，不必在每個 handler 重複 `#[api_response]`。filter 會被試到的每一條路由（[`RouteInfo::filters`](hornero-core.md#routesrouteinfo-與-enhancerinfo)：handler、controller、`Hornero::filter`、`AppFilter`）都會列出這些回應，body 是 `ProblemDetails`。
+讓 guard、extractor 或 exception filter 在文件中宣告它產生的錯誤回應，不必在每個 handler 重複 `#[api_response]`。它出現的每一條路由都會列出這些回應，body 是 `ProblemDetails`：guard 是 `applies` 這條路由的（[`RouteInfo::guards`](hornero-core.md#routesrouteinfo-與-enhancerinfo)），extractor 是 handler 要求的，filter 是會被試到的（handler、controller、`Hornero::filter`、`AppFilter`）。
 
 | 方法 | 說明 |
 |---|---|
-| `responses(route)` | 這條路由要列出的狀態碼與說明。hornero 不知道哪條路由會拋出 filter 的錯誤型別，所以每條會試到這個 filter 的路由都會呼叫它；依路由的路徑或 metadata 決定，路由不會拋出這個錯誤時回傳空的清單 |
+| `responses(route)` | 這條路由要列出的狀態碼與說明。依路由的路徑或 metadata 決定，例如 403 只列在有 `#[meta(OwnerOnly)]` 的路由；回傳空的清單就是這條路由什麼都不列 |
 
-| 規則 | 說明 |
-|---|---|
-| 與 `#[api_response]` | 路由自己的 `#[api_response]`（handler 或 controller 上的）同一個狀態碼時，以它為準 |
-| 多個 filter | 同一個狀態碼以先被試到的 filter 為準 |
-| 記錄 | 開啟 `openapi` feature 時，`#[derive(Injectable)]` 與 `#[injectable]` 會記錄實作了 `ApiErrors` 的型別的回應；手寫的 `Injectable` 用 [`describe_errors`](#describe_errors) |
+一條路由的錯誤回應由這些來源合併，同一個狀態碼的說明依序全部列出（`- a`、`- b`），重複的只列一次：
 
-範例見 [OpenAPI](../guide/16-openapi.md#錯誤回應從-exception-filter-推導)。
+1. 路由自己的 `#[api_response]`（handler 的，再來是 controller 的）。有 `replace` 時，後面的來源都不列入：handler 上的 `replace` 也排除 controller 的，controller 上的保留 handler 自己寫的。
+2. `#[raises(..)]`：錯誤型別的 [`ErrorStatus`](hornero-core.md#trait-errorstatusstatusfilter-與-variantstatus) 宣告的狀態碼與說明。
+3. `Valid<E>` 的 422。
+4. guard、extractor、filter 的 `ApiErrors`，依這個順序。
+
+沒有任何說明的狀態碼用標準的 reason phrase，例如 `Not Found`。
+
+開啟 `openapi` feature 時，`#[derive(Injectable)]` 與 `#[injectable]` 會記錄實作了 `ApiErrors` 的型別的回應；手寫的 `Injectable` 用 [`describe_errors`](#describe_errors)。
+
+範例見 [OpenAPI](../guide/16-openapi.md#錯誤回應從-guardextractor-與-filter-推導)。
 
 ---
 
@@ -290,4 +299,41 @@ pub trait ApiErrors {
 pub fn describe_errors<F: ApiErrors>(meta: &mut Metadata);
 ```
 
-在 [`Injectable::describe`](hornero-core.md#trait-injectable) 中記錄 `F` 的錯誤回應，給手寫 `Injectable` 的 filter 使用，用法和 [`describe_security`](#describe_security) 相同。用 derive 的 filter 不需要它。
+在 [`Injectable::describe`](hornero-core.md#trait-injectable) 中記錄 `F` 的錯誤回應，給手寫 `Injectable` 的 guard、extractor 或 filter 使用，用法和 [`describe_security`](#describe_security) 相同。用 derive 的不需要它。
+
+---
+
+## `trait ApiParams`
+
+```rust,ignore
+pub trait ApiParams {
+    type Params: IntoParams;
+}
+```
+
+讓 guard 或 extractor 描述它讀的路徑或 query 參數：它出現的每一條路由都會用這些描述，handler 不必為了文件再取一次參數。handler 自己的 `Path<..>` 與 `Query<..>` 描述的參數優先；它們沒有說明時（例如 tuple 的 `Path<(i32, i32)>`），用 guard 或 extractor 的說明補上。`#[into_params(parameter_in = ..)]` 沒有指定位置的參數是路徑參數。
+
+```rust,ignore
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
+struct GroupPath {
+    /// The group's id.
+    group_id: i32,
+}
+
+impl ApiParams for GroupGuard {
+    type Params = GroupPath;
+}
+```
+
+開啟 `openapi` feature 時，`#[derive(Injectable)]` 與 `#[injectable]` 會記錄它；手寫的 `Injectable` 用 [`describe_params`](#describe_params)。範例見 [讀取路徑參數](../guide/05-request-pipeline.md#讀取路徑參數)。
+
+---
+
+## `describe_params`
+
+```rust,ignore
+pub fn describe_params<T: ApiParams>(meta: &mut Metadata);
+```
+
+在 [`Injectable::describe`](hornero-core.md#trait-injectable) 中記錄 `T` 的參數，用法和 [`describe_security`](#describe_security) 相同。

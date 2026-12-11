@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+ --> tests/ui/error_status_422_details_not_field_errors.rs:7:13
+  |
+7 |     Invalid(Vec<u32>),
+  |             ^^^ expected `&Vec<FieldError>`, found `&Vec<u32>`
+  |
+  = note: expected reference `&Vec<FieldError>`
+             found reference `&Vec<u32>`

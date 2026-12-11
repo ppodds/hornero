@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use garde::Validate;
 use hornero::openapi::ToSchema;
+use hornero_validation::ValidationDoc;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::dto::UserRef;
@@ -53,11 +54,10 @@ pub struct Transfer {
 }
 
 /// Confirms the plan made at `revision`.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmSettlement {
     #[garde(range(min = 0))]
-    #[schema(minimum = 0)]
     pub revision: i64,
 }
 

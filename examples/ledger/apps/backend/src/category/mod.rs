@@ -8,13 +8,14 @@ pub mod service;
 use hornero::prelude::*;
 
 use self::controller::CategoryController;
+use self::error::CategoryError;
 use self::service::CategoryService;
 use crate::access::AccessModule;
 
 #[module(
     imports = [AccessModule],
     controllers = [CategoryController],
-    providers = [CategoryService],
+    providers = [CategoryService, AppFilter<StatusFilter<CategoryError>>],
     exports = [CategoryService],
 )]
 pub struct CategoryModule;

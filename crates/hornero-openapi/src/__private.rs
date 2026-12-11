@@ -2,15 +2,15 @@
 //! hornero's `openapi` feature. Not public API: it changes without notice.
 //!
 //! The macros only see syntax, so whether a type implements `ToSchema`, `IntoParams`,
-//! `ApiSecurity` or `ApiErrors` is decided by autoref specialization on [`Probe`]: the generated
+//! `ApiSecurity`, `ApiErrors` or `ApiParams` is decided by autoref specialization on [`Probe`]: the generated
 //! code calls a method on `&&Probe<T>` (or `&&&Probe<T>`), and method resolution picks the most
 //! specific trait whose bounds `T` meets, falling back to one that only records a warning (or does
 //! nothing). A missing impl never fails the build.
 
-use std::any::type_name;
+use std::any::{TypeId, type_name};
 use std::marker::PhantomData;
 
-use hornero_core::Metadata;
+use hornero_core::{ErrorStatus, Metadata, VariantStatus};
 use utoipa::openapi::path::{Parameter, ParameterBuilder};
 use utoipa::openapi::schema::{
     ArrayBuilder, ObjectBuilder, OneOfBuilder, Schema, SchemaFormat, SchemaType, Type,
@@ -21,6 +21,8 @@ pub use utoipa::openapi::path::ParameterIn;
 pub use utoipa::{IntoParams, PartialSchema, ToSchema};
 
 use crate::errors::{ApiErrors, describe_errors};
+use crate::params::{ApiParams, describe_params};
+pub use crate::rules::{FieldRules, LengthMode, Nested, ParamRules, Rule, RuleNumber, SchemaRules};
 use crate::security::{ApiSecurity, describe_security};
 
 /// Named schemas, as `ToSchema::schemas` collects them.
@@ -134,6 +136,17 @@ pub struct ParamsDoc {
     pub(crate) params: Vec<Parameter>,
     pub(crate) components: Components,
     pub(crate) warnings: Vec<String>,
+}
+
+impl ParamsDoc {
+    /// Adds the validation rules of the type the parameters come from, if it has
+    /// `#[derive(ValidationDoc)]`.
+    pub fn with_rules(mut self, rules: Option<ParamRules>) -> Self {
+        if let Some(rules) = rules {
+            crate::rules::apply_to_params(&mut self.params, rules, &mut self.warnings);
+        }
+        self
+    }
 }
 
 /// Selects what `T` can be documented as; see the module documentation.
@@ -340,6 +353,109 @@ impl<T: ?Sized> NoErrorsProbe for Probe<T> {
     fn describe_errors_into(&self, _meta: &mut Metadata) {}
 }
 
+/// Picked for `(&&Probe::<T>::new())` when `T: ApiParams`.
+pub trait ApiParamsProbe {
+    /// Stores `T`'s parameters in `meta`.
+    fn describe_params_into(&self, meta: &mut Metadata);
+}
+
+impl<T: ApiParams> ApiParamsProbe for &Probe<T> {
+    fn describe_params_into(&self, meta: &mut Metadata) {
+        describe_params::<T>(meta);
+    }
+}
+
+/// The fallback of [`ApiParamsProbe`].
+pub trait NoApiParamsProbe {
+    /// Does nothing.
+    fn describe_params_into(&self, meta: &mut Metadata);
+}
+
+impl<T: ?Sized> NoApiParamsProbe for Probe<T> {
+    fn describe_params_into(&self, _meta: &mut Metadata) {}
+}
+
+/// Picked for `(&&Probe::<T>::new())` when `T: ToSchema + SchemaRules`: a body type, or one a
+/// field dives into.
+pub trait SchemaRulesProbe {
+    /// `T`'s rules, for its component schema.
+    fn schema_rules(&self) -> Option<Nested>;
+}
+
+impl<T: ToSchema + SchemaRules> SchemaRulesProbe for &Probe<T> {
+    fn schema_rules(&self) -> Option<Nested> {
+        Some(Nested::new(
+            || T::name().into_owned(),
+            type_name::<T>(),
+            T::fields,
+        ))
+    }
+}
+
+/// The fallback of [`SchemaRulesProbe`].
+pub trait NoSchemaRulesProbe {
+    /// None.
+    fn schema_rules(&self) -> Option<Nested>;
+}
+
+impl<T: ?Sized> NoSchemaRulesProbe for Probe<T> {
+    fn schema_rules(&self) -> Option<Nested> {
+        None
+    }
+}
+
+/// Picked for `(&&Probe::<T>::new())` when `T: SchemaRules`: a type extracted as parameters.
+pub trait ParamRulesProbe {
+    /// `T`'s rules, for its parameters.
+    fn param_rules(&self) -> Option<ParamRules>;
+}
+
+impl<T: SchemaRules> ParamRulesProbe for &Probe<T> {
+    fn param_rules(&self) -> Option<ParamRules> {
+        Some(ParamRules::new(type_name::<T>(), T::fields))
+    }
+}
+
+/// The fallback of [`ParamRulesProbe`].
+pub trait NoParamRulesProbe {
+    /// None.
+    fn param_rules(&self) -> Option<ParamRules>;
+}
+
+impl<T: ?Sized> NoParamRulesProbe for Probe<T> {
+    fn param_rules(&self) -> Option<ParamRules> {
+        None
+    }
+}
+
+/// A `range` bound, for `#[derive(ValidationDoc)]`: `(&&NumberProbe(&bound)).number()` is the
+/// bound as a JSON number, or `None` for a bound that is not a number.
+pub struct NumberProbe<'a, T: ?Sized>(pub &'a T);
+
+/// Picked for `(&&NumberProbe(&bound))` when the bound is a number.
+pub trait IsNumber {
+    /// The bound.
+    fn number(&self) -> Option<utoipa::Number>;
+}
+
+impl<T: RuleNumber + ?Sized> IsNumber for &NumberProbe<'_, T> {
+    fn number(&self) -> Option<utoipa::Number> {
+        self.0.number()
+    }
+}
+
+/// The fallback of [`IsNumber`].
+pub trait NotNumber {
+    /// None.
+    fn number(&self) -> Option<utoipa::Number>;
+}
+
+impl<T: ?Sized> NotNumber for NumberProbe<'_, T> {
+    fn number(&self) -> Option<utoipa::Number> {
+        None
+    }
+}
+
 /// A request or response body.
 pub(crate) struct BodyDoc {
     pub(crate) content_type: String,
@@ -352,6 +468,15 @@ pub(crate) struct ResponseDoc {
     pub(crate) status: u16,
     pub(crate) description: Option<String>,
     pub(crate) body: Option<BodyDoc>,
+    /// `replace`: the only description of its status.
+    pub(crate) replace: bool,
+}
+
+/// One type of `#[raises(..)]`: the statuses of the variants named, or of all of them.
+pub(crate) struct RaisedDoc {
+    pub(crate) type_id: TypeId,
+    pub(crate) type_name: String,
+    pub(crate) statuses: Vec<VariantStatus>,
 }
 
 /// What `#[routes]` inferred from a handler's signature and read from its attributes.
@@ -366,10 +491,15 @@ pub struct OperationDoc {
     pub(crate) params: Vec<ParamsDoc>,
     pub(crate) body: Option<BodyDoc>,
     pub(crate) returns: Option<BodyDoc>,
+    /// `Created<T>`: the success response is a 201 with a `Location` header.
+    pub(crate) created: bool,
     pub(crate) unrecognized_return: Option<String>,
     pub(crate) fallible: bool,
     pub(crate) validated: bool,
     pub(crate) responses: Vec<ResponseDoc>,
+    pub(crate) raised: Vec<RaisedDoc>,
+    /// The validation rules of the body's type.
+    pub(crate) rules: Vec<Nested>,
 }
 
 impl OperationDoc {
@@ -422,6 +552,11 @@ impl OperationDoc {
         });
     }
 
+    /// The validation rules of the body's type, from `#[derive(ValidationDoc)]`.
+    pub fn body_rules(&mut self, rules: Option<Nested>) {
+        self.rules.extend(rules);
+    }
+
     /// `Valid<E>`: a validation failure is a 422.
     pub fn validated(&mut self) {
         self.validated = true;
@@ -436,6 +571,12 @@ impl OperationDoc {
         });
     }
 
+    /// `Created<T>`: a 201 whose body is `schema`, with a `Location` header.
+    pub fn created(&mut self, content_type: &str, schema: SchemaDoc) {
+        self.returns(content_type, schema);
+        self.created = true;
+    }
+
     /// The return type, or the part of it that carries the body, is one `#[routes]` does not
     /// recognize, written as in the signature: a success response left without a body is a
     /// warning.
@@ -448,12 +589,13 @@ impl OperationDoc {
         self.fallible = true;
     }
 
-    /// `#[api_response(status, description = "..", body = T, content_type = "..")]`.
+    /// `#[api_response(status, description = "..", body = T, content_type = "..", replace)]`.
     pub fn response(
         &mut self,
         status: u16,
         description: Option<&str>,
         body: Option<(&str, SchemaDoc)>,
+        replace: bool,
     ) {
         self.responses.push(ResponseDoc {
             status,
@@ -463,6 +605,28 @@ impl OperationDoc {
                 schema,
                 required: true,
             }),
+            replace,
+        });
+    }
+
+    /// `#[raises(E::Variant, ..)]` (`variants` named) or `#[raises(E)]` (`variants` empty: every
+    /// 4xx of `E`).
+    pub fn raises<E: ErrorStatus>(&mut self, variants: &[&str]) {
+        let statuses = E::statuses()
+            .iter()
+            .filter(|variant| {
+                if variants.is_empty() {
+                    (400..500).contains(&variant.status)
+                } else {
+                    variants.contains(&variant.variant)
+                }
+            })
+            .copied()
+            .collect();
+        self.raised.push(RaisedDoc {
+            type_id: TypeId::of::<E>(),
+            type_name: short_type_name(type_name::<E>()),
+            statuses,
         });
     }
 }

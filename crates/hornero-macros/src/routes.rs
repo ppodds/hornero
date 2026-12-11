@@ -257,6 +257,7 @@ fn register_route(method: &ImplItemFn, spec: RouteSpec) -> syn::Result<TokenStre
         meta,
         api,
     } = spec;
+    let checks = api.checks();
     let doc = openapi::route_doc(method, api);
     // The handler's deprecation is for its callers, not for the registration calling it.
     let allow_deprecated = method
@@ -265,6 +266,7 @@ fn register_route(method: &ImplItemFn, spec: RouteSpec) -> syn::Result<TokenStre
         .any(|attr| attr.path().is_ident("deprecated"))
         .then(|| quote!(#[allow(deprecated)]));
     Ok(quote_spanned! {sig.span()=>
+        #checks
         #allow_deprecated
         c.route(
             #http_method,

@@ -40,7 +40,8 @@ pub struct Hornero { /* ... */ }
 | `fn override_provider<T: ?Sized>(self, value: Arc<T>) -> Self` | 以 `value` 取代所有 `T` 的 provider；原本的依賴不再需要 |
 | `fn override_value<T>(self, value: T) -> Self` | 同上，傳值 |
 | `fn override_with(self, def: ProviderDef) -> Self` | 以任意 `ProviderDef` 取代所有 `def.key()` 的 provider；取代帶 qualifier 的 provider 也用它：`override_with(ProviderDef::value(fake).qualified::<Primary>())`。同一個 key 註冊多次時，最後註冊的生效，被取代的不會回報為 `UnusedOverride` |
-| `fn override_guard<G>(self, guard: impl Guard) -> Self` | 以任意 `Guard` 取代所有用到 guard `G` 的地方 |
+| `fn override_guard<G>(self, guard: impl Guard) -> Self` | 以任意 `Guard` 取代所有用到 guard `G` 的地方；`G` 的 `applies` 仍決定它在哪些路由上執行。替換品不產生 `G` 的 proof：要替換 [`ProofGuard`](#trait-proofguard-與-guardedg) 請用 `override_proof` |
+| `fn override_proof<G: ProofGuard>(self, proof: G::Proof) -> Self` | 以一個每次都放行、proof 固定是 `proof` 的 guard 取代 `G`：`Guarded<G>` 拿到 `proof`，`requires` 它的 guard 也讀得到 |
 | `fn override_interceptor<I>(self, interceptor: impl Interceptor) -> Self` | 同上，interceptor |
 | `fn override_filter<F>(self, filter: impl ExceptionFilter) -> Self` | 同上，exception filter |
 | `fn override_middleware<M>(self, middleware: impl Middleware) -> Self` | 同上，DI middleware：`Hornero::middleware`、模組的 `middleware` 與 `AppMiddleware<M>` 註冊的都會被替換，原本 middleware 的依賴不再需要 |
@@ -569,6 +570,8 @@ pub struct Extracted<E: Extractor>(pub E::Output);
 ```rust,ignore
 pub trait Guard: Send + Sync + 'static {
     fn can_activate(&self, ctx: &mut GuardContext<'_>) -> impl Future<Output = Result<(), HttpError>> + Send;
+    fn applies(route: &RouteContext) -> bool { true }
+    fn requires(guards: &mut RequiredGuards) {}
 }
 
 pub struct GuardContext<'a> {
@@ -582,8 +585,49 @@ pub struct GuardContext<'a> {
 | 項目 | 說明 |
 |---|---|
 | `can_activate` | 回傳 `Ok(())` 放行；`Err(HttpError)` 以該錯誤回應（通常是 401 或 403） |
+| `applies` | 這個 guard 在 `route` 上會不會執行，在組裝路由時決定，只看靜態資訊（method、路徑、metadata）。回傳 `false` 的路由不執行它，[`RouteInfo::guards`](#routesrouteinfo-與-enhancerinfo) 也不列出它，所以 OpenAPI 文件不會在那裡列出它的安全性方案與錯誤。`override_guard` 的替換品沿用原本 guard 的 `applies` |
+| `requires` | 它讀取哪些 guard 的 proof：呼叫 `guards.proof::<G>()`。這些 guard 必須在同一條路由上、在它之前執行，否則是啟動錯誤 [`MissingGuard`](#enum-problem) |
 | `GuardContext::route` | 路由資訊與 metadata |
 | `GuardContext::parts` | request head；可以把資料寫進 `parts.extensions` 給後續元件使用 |
+| `fn GuardContext::proof<G: ProofGuard>(&self) -> Result<&G::Proof, HttpError>` | 在它之前執行的 `ProofGuard` `G` 的 proof。`G` 沒有執行時是 500，訊息指出缺少哪個 guard；在 `requires` 宣告 `G`，啟動時就會檢查 |
+
+### `trait ProofGuard` 與 `Guarded<G>`
+
+```rust,ignore
+pub trait ProofGuard: Send + Sync + 'static {
+    type Proof: Clone + Send + Sync + 'static;
+    fn check(&self, ctx: &mut GuardContext<'_>) -> impl Future<Output = Result<Self::Proof, HttpError>> + Send;
+    fn applies(route: &RouteContext) -> bool { true }
+    fn requires(guards: &mut RequiredGuards) {}
+}
+
+impl<G: ProofGuard> Guard for G { /* ... */ }
+
+pub struct Guarded<G: ProofGuard>(pub G::Proof);
+```
+
+會找到某個東西的 guard：驗證身分的 guard 找到使用者，成員檢查找到呼叫者在群組裡的身分。`check` 通過時回傳 proof，hornero 把它存在 request 裡。每個 `ProofGuard` 都是 `Guard`，註冊方式相同（`#[guards]`、`AppGuard<G>`、`Hornero::guard`）。
+
+| 項目 | 說明 |
+|---|---|
+| `type Proof` | guard 證明的東西 |
+| `check` | `Ok(proof)` 放行；`Err` 以該錯誤回應 |
+| `applies`、`requires` | 同 `Guard` |
+| `Guarded<G>` | handler 參數：`G` 的 proof。實作了 `Deref<Target = G::Proof>`；`fn into_inner(self) -> G::Proof` 取出。handler 拿它時，啟動會檢查 `G` 在那條路由上執行（`applies` 也算），否則是 [`MissingGuard`](#enum-problem) |
+
+常見做法是替 `Guarded<G>` 取別名，例如 `type CurrentUser = Guarded<SessionGuard>;`。見 [Request pipeline](../guide/05-request-pipeline.md#proofguard-證明的事)。
+
+### `RequiredGuards`
+
+```rust,ignore
+pub struct RequiredGuards { /* ... */ }
+
+impl RequiredGuards {
+    pub fn proof<G: ProofGuard>(&mut self) -> &mut Self;
+}
+```
+
+`Guard::requires` 收到的清單。`proof::<G>()` 宣告這個 guard 讀取 `G` 的 proof，所以 `G` 必須在它之前執行。
 
 ### `trait Interceptor` 與 `CallHandler`
 
@@ -679,6 +723,37 @@ assert_eq!(res.json::<serde_json::Value>()["detail"], "item 3 is out of stock");
 # }
 ```
 
+### `trait ErrorStatus`、`StatusFilter` 與 `VariantStatus`
+
+```rust,ignore
+pub trait ErrorStatus: std::error::Error + Send + Sync + 'static {
+    fn answer(&self) -> HttpError;
+    fn statuses() -> &'static [VariantStatus];
+}
+
+pub struct StatusFilter<E>(/* ... */);
+
+pub struct VariantStatus {
+    pub variant: &'static str,
+    pub status: u16,
+    pub description: Option<&'static str>,
+}
+```
+
+狀態碼宣告在錯誤型別上的 domain error。通常用 `#[derive(ErrorStatus)]` 實作：每個 variant 加上 `#[status(code, description = "..", details)]`（struct 加在型別上），見 [錯誤處理](../guide/08-errors.md#errorstatus狀態碼寫在錯誤型別上)。
+
+| 項目 | 說明 |
+|---|---|
+| `answer` | 這個錯誤的回答。derive 產生的：4xx 的訊息是 `Display`，5xx 是 `internal server error`；有 `details` 的 variant 把唯一的欄位當成 `with_details` 的值（422 的必須是 `Vec<FieldError>`，5xx 不接受 `details`） |
+| `statuses` | 每個 variant 的狀態碼與文件說明，給 `#[raises]` 與 OpenAPI 文件使用 |
+| `VariantStatus::variant` | variant 名稱；struct 是型別名稱 |
+| `VariantStatus::status` | 狀態碼 |
+| `VariantStatus::description` | `#[status(.., description = "..")]`，文件裡這個狀態碼的說明 |
+| `VariantStatus::details` | 是否有 `details`：回答把欄位放在 `errors`。422 有它時，文件記成 `ValidationProblem` |
+| `StatusFilter<E>` | 以 `E::answer` 轉換 `E` 的 exception filter。以 `AppFilter<StatusFilter<E>>` 註冊，或在 controller 寫 `#[filters(StatusFilter<E>)]` |
+
+`#[raises(E::Variant, ..)]`（hornero-macros）在 handler 或 controller 上宣告這條路由會拋出的錯誤，給 OpenAPI 文件使用；variant 寫錯是編譯錯誤。
+
 ### `ErrorRenderer`
 
 ```rust,ignore
@@ -708,7 +783,10 @@ pub struct AppGuard<G>(/* ... */);
 pub struct AppInterceptor<I>(/* ... */);
 pub struct AppFilter<F>(/* ... */);
 pub struct AppMiddleware<M>(/* ... */);
+pub struct AppLayer<P>(/* ... */);
 ```
+
+`AppLayer<P>` 見 [`trait LayerProvider`](#trait-layerprovider-與-applayer)。
 
 在模組裡註冊套用到整個應用的 guard、interceptor、exception filter 與 middleware，相當於 Nest 的 `{ provide: APP_GUARD, useClass: G }`、`APP_INTERCEPTOR`、`APP_FILTER`，以及模組 `configure` 裡的 `consumer.apply(M).forRoutes('*')`。它們是 token 型別，不會被建構，放進 `providers` 或傳給 `ModuleDef::provide` 即可。
 
@@ -779,6 +857,26 @@ assert_eq!(app.client().get("/notes").await.status(), StatusCode::UNAUTHORIZED);
 assert_eq!(app.client().with_bearer("secret").get("/notes").await.status(), StatusCode::OK);
 # }
 ```
+
+### `trait LayerProvider` 與 `AppLayer`
+
+```rust,ignore
+pub trait LayerProvider: Send + Sync + 'static {
+    type Layer: Layer<Route> + Clone + Send + Sync + 'static;
+    fn layer(&self) -> Self::Layer;
+}
+```
+
+建立 tower layer 的 provider，給需要依賴的 layer 使用（例如 session store 需要資料庫連線池）。在模組的 `providers` 寫 `AppLayer<P>`：建立應用時，hornero 在宣告它的模組解析 `P`，呼叫一次 `layer()`，把結果套在整個應用外面。
+
+| 項目 | 說明 |
+|---|---|
+| `type Layer` | bound 與 `Hornero::layer` 相同：`L::Service` 是回應為 `IntoResponse`、錯誤為 `Infallible` 的 `Service<Request>` |
+| 位置 | 在 `Hornero::layer` 與全域 middleware 裡面，`CatchPanicLayer` 外面；多個 `AppLayer` 依 `AppGuard` 的順序，先的在外層 |
+| 依賴 | `P` 的依賴在宣告的模組裡必須可見，否則是 `MissingDependency` |
+| layer 的錯誤 | layer 回的空白錯誤（沒有 body、沒有 `Content-Type` 的 4xx、5xx）在最外層交給 renderer 重新渲染，保留 header。mount 的 axum router 回的空白錯誤也一樣，因為 hornero 分不出它來自 handler 還是 router 裡的 layer；要原樣送出，回應加上 body 或 `Content-Type` |
+
+見 [Request pipeline](../guide/05-request-pipeline.md#需要依賴的-tower-layer)。
 
 ### `trait Middleware`
 
@@ -867,7 +965,7 @@ pub struct EnhancerInfo { /* ... */ }
 | `fn handler(&self) -> &'static str` | handler 名稱 |
 | `fn module(&self) -> &str` | 註冊這個 controller 的模組名稱 |
 | `fn meta<T: Send + Sync + 'static>(&self) -> Option<&T>` | 型別為 `T` 的 metadata，與 guard 在 `RouteContext::meta` 看到的相同：handler 層級優先於 controller 層級 |
-| `fn guards(&self) -> &[EnhancerInfo]` | 這條路由會執行的 guard，依執行順序：全域的（先 `Hornero::guard`，再模組宣告的 `AppGuard`）、controller 的、handler 的 |
+| `fn guards(&self) -> &[EnhancerInfo]` | 這條路由會執行的 guard，依執行順序：全域的（先 `Hornero::guard`，再模組宣告的 `AppGuard`）、controller 的、handler 的。`applies` 排除這條路由的 guard 不在裡面 |
 | `fn filters(&self) -> &[EnhancerInfo]` | 可能轉換這條路由拋出的錯誤的 exception filter，依比對順序（第一個符合錯誤型別的處理）：handler 的、controller 的、全域的（先 `Hornero::filter`，再模組宣告的 `AppFilter`） |
 | `fn extractors(&self) -> &[EnhancerInfo]` | handler 要求的 `Extractor`，依參數順序，重複的只列一次 |
 
@@ -876,6 +974,7 @@ pub struct EnhancerInfo { /* ... */ }
 | `fn name(&self) -> &str` | enhancer 名稱（不含路徑的型別名稱） |
 | `fn type_id(&self) -> TypeId` | enhancer 型別的 `TypeId` |
 | `fn is<T: 'static>(&self) -> bool` | enhancer 是否為 `T` |
+| `fn error_type(&self) -> Option<TypeId>` | exception filter 處理的錯誤型別（`ExceptionFilter::Error`）；其他 enhancer 是 `None` |
 | `fn meta<T: Send + Sync + 'static>(&self) -> Option<&T>` | enhancer 用 [`Injectable::describe`](#trait-injectable) 描述自己的 metadata，例如 `hornero-openapi` 從實作 `ApiSecurity` 的 guard 或 extractor 取得的 security scheme，或從實作 `ApiErrors` 的 filter 取得的錯誤回應 |
 
 ```rust
@@ -935,6 +1034,7 @@ pub struct HttpError { /* ... */ }
 | `fn not_found(message) -> Self` | 404 |
 | `fn conflict(message) -> Self` | 409 |
 | `fn unprocessable(message) -> Self` | 422 |
+| `fn validation(errors: Vec<FieldError>) -> Self` | 422 `validation failed`，`errors` 是每個欄位的 [`FieldError`](#fielderror)：和 hornero-validation 的 `Valid` 回應相同的形狀 |
 | `fn internal(message) -> Self` | 500 |
 | `fn from_boxed(source: BoxError) -> Self` | 500 `internal server error`，`source` 成為內部原因。是回答：exception filter 看不到 |
 | `impl<E: std::error::Error + Send + Sync + 'static> From<E>` | `?` 做的轉換：拋出 `err`，交給 `Error = E` 的 exception filter；沒有 filter 時是 500 `internal server error`，log 寫出 `E` 的型別。axum 預設 feature 裡的 rejection（`JsonRejection`、`QueryRejection`、`PathRejection` 等，以及組成它們的 `JsonSyntaxError`、`FailedToDeserializeQueryString` 等變體；開啟 `multipart` feature 時也包括讀取 `Multipart` 的錯誤；`ws` 的型別不在內，需要 filter）保留原本的狀態碼與訊息，是回答，filter 看不到，與 handler 參數的 rejection 相同 |
@@ -986,6 +1086,37 @@ let err = HttpError::raise(boxed);
 assert!(err.is::<std::io::Error>());
 ```
 
+### `FieldError`
+
+```rust,ignore
+pub struct FieldError { /* path, message */ }
+```
+
+一個欄位的錯誤：驗證失敗的 422 在 `errors` 列出它們。實作了 `Serialize`、`Deserialize`、`Clone`、`Debug`、`PartialEq`、`Eq`，序列化成 `{ "path": .., "message": .. }`。
+
+| 方法 | 說明 |
+|---|---|
+| `fn new(path: impl Into<String>, message: impl Into<String>) -> Self` | `path` 是欄位的位置，例如 `split.participants[1].value`；空字串是整個輸入 |
+| `fn within(self, parent: &str) -> Self` | 放到 `parent` 底下：`value` 變成 `parent.value`，`[1]` 變成 `parent[1]`，空字串變成 `parent` |
+| `fn path(&self) -> &str` | 欄位的位置 |
+| `fn message(&self) -> &str` | 原因 |
+
+### `Created<T>`
+
+```rust,ignore
+pub struct Created<T> { /* ... */ }
+```
+
+201 Created：`body` 以 JSON 回應，新資源的 URL 在 `Location`。OpenAPI 文件從回傳型別推導 201、body 與 `Location` header。
+
+| 建構方式 | `Location` |
+|---|---|
+| `fn child(id: impl Display, body: T) -> Self` | request 的路徑加上 `/{id}`：`POST /api/groups/1/transactions` 回 `/api/groups/1/transactions/42`。`id` 以一個路徑片段做 percent-encoding |
+| `fn at(path: impl Into<String>, body: T) -> Self` | global prefix 底下的 `path`：prefix 是 `/api` 時，`Created::at("/auth/me", user)` 回 `/api/auth/me`。應用被 nest 在其他 router 底下時，和 `child` 一樣加上那段路徑 |
+| `fn new(location: impl Into<String>, body: T) -> Self` | 照原樣：完整的 URL，或已經包含 prefix 的路徑 |
+
+`child` 與 `at` 由路由算出位置，只能當 controller handler 的回應；掛載的 axum router 裡用 `new`，否則回應沒有 `Location`，並以 `tracing::warn!` 記錄。`T` 需要 `Serialize`，序列化失敗時回應是那個錯誤。
+
 ### `BootError`
 
 ```rust,ignore
@@ -1031,6 +1162,7 @@ pub struct ShutdownError { /* ... */ }
 | `UnusedOverride` | `provider` | override 了沒有任何模組提供的型別 |
 | `InvalidProvider` | `provider`、`reason`、`hint` | provider 的註冊本身有誤，例如 `with_hooks::<T>()` 的 `T` 不是這個 provider 的型別，或固定的值（`value`、`from_arc`）宣告成 `Scope::Transient`；`hint` 依原因給出修正方式 |
 | `InvalidRoute` | `handler`、`reason` | 舊路徑語法、不支援的 method、axum 拒絕的路由 |
+| `MissingGuard` | `handler`、`guard`、`required_by`、`hint` | handler 的 `Guarded<G>` 參數，或某個 guard 的 `requires`，要 `G` 的 proof，但 `G` 沒有在那條路由上、在它之前執行；`hint` 說明是沒有註冊、`applies` 排除了這條路由，還是執行順序在後面 |
 | `DuplicateRoute` | `method`、`path`、`first`、`second` | 兩個 handler 處理同一個 method 與路徑 |
 | `Construction` | `item`、`source` | provider 建構失敗 |
 | `Hook` | `item`、`hook`、`source` | 生命週期 hook 失敗 |

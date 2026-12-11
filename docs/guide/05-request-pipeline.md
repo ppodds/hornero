@@ -16,9 +16,10 @@ hornero 有四種可注入的 enhancer，加上錯誤 renderer 與 tower layer�
 由外到內：
 
 ```text
-5xx log                                         最外層，依最終回應記錄
+5xx log 與 layer 錯誤的渲染                     最外層，依最終回應記錄
 全域 middleware      Hornero::middleware、AppMiddleware  包住所有路由與 404 fallback
 全域 tower layer     Hornero::layer
+DI 建立的 tower layer AppLayer<P>
 CatchPanicLayer                                 panic → 500，由 renderer 渲染
   模組 middleware    #[module(middlewares = [..])]  只包住該模組的路由與 mount
   模組 tower layer   ModuleDef::layer
@@ -45,6 +46,10 @@ middleware 與 tower layer 是 axum 的 layer，處理的是回應。從 rendere
 ```rust,ignore
 pub trait Guard: Send + Sync + 'static {
     fn can_activate(&self, ctx: &mut GuardContext<'_>) -> impl Future<Output = Result<(), HttpError>> + Send;
+    /// 這個 guard 會不會在這條路由上執行；預設是會
+    fn applies(route: &RouteContext) -> bool { true }
+    /// 它讀取哪些 guard 的 proof，那些 guard 必須在它之前執行
+    fn requires(guards: &mut RequiredGuards) {}
 }
 
 pub struct GuardContext<'a> {
@@ -53,33 +58,40 @@ pub struct GuardContext<'a> {
 }
 ```
 
-guard 回傳 `Result` 而不是 `bool`，所以 guard 可以自己決定回 401 還是 403，以及錯誤訊息。guard 可以把資料寫進 `parts.extensions`，例如已驗證的使用者，讓之後的 guard、interceptor 與 extractor 讀取。
+guard 回傳 `Result` 而不是 `bool`，所以 guard 可以自己決定回 401 還是 403，以及錯誤訊息。
 
-以下範例包含一個驗證 bearer token 的 guard、一個讀取 metadata 的權限 guard，以及一個「proof」extractor：
+### Proof：guard 證明的事
+
+驗證身分的 guard 通常會找到一個東西：登入的使用者、呼叫者在群組裡的身分。實作 `ProofGuard` 而不是 `Guard`，`check` 通過時回傳這個 proof，handler 以 `Guarded<G>` 參數取得：
+
+<!-- ignore: trait 簽章摘要，真正的定義在 hornero-core -->
+```rust,ignore
+pub trait ProofGuard: Send + Sync + 'static {
+    type Proof: Clone + Send + Sync + 'static;
+    fn check(&self, ctx: &mut GuardContext<'_>) -> impl Future<Output = Result<Self::Proof, HttpError>> + Send;
+    fn applies(route: &RouteContext) -> bool { true }
+    fn requires(guards: &mut RequiredGuards) {}
+}
+```
+
+- **handler 拿 `Guarded<G>`**：`Deref` 到 proof，`into_inner()` 取出。常見做法是取個別名：`type CurrentUser = Guarded<AuthGuard>;`。
+- **啟動時檢查**：handler 拿 `Guarded<G>`，`G` 卻沒有在那條路由上、在它之前執行，是啟動錯誤 `missing guard`，不會等到 request 才回 500。`G` 的 `applies` 排除了那條路由也一樣。
+- **guard 讀別的 guard 的 proof**：在 `requires` 宣告，用 `ctx.proof::<AuthGuard>()` 讀取。宣告的 guard 不在它之前執行，同樣是啟動錯誤。
+
+以下範例包含一個驗證 bearer token 的 guard，以及一個讀取 metadata 與前者 proof 的權限 guard：
 
 ```rust
-use hornero::axum::extract::FromRequestParts;
-use hornero::axum::http::request::Parts;
 use hornero::prelude::*;
 
-/// 已驗證的呼叫者。handler 參數裡有它，就證明 request 通過了 AuthGuard。
+/// 已驗證的呼叫者：AuthGuard 的 proof。
 #[derive(Clone)]
 struct AuthUser {
     name: String,
     admin: bool,
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
-    type Rejection = HttpError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, HttpError> {
-        parts
-            .extensions
-            .get::<AuthUser>()
-            .cloned()
-            .ok_or_else(|| HttpError::unauthorized("authentication required"))
-    }
-}
+/// handler 參數裡有它，就證明 request 通過了 AuthGuard。
+type CurrentUser = Guarded<AuthGuard>;
 
 #[derive(Injectable)]
 struct TokenStore;
@@ -99,8 +111,10 @@ struct AuthGuard {
     tokens: Arc<TokenStore>, // guard 也是 provider，可以有依賴
 }
 
-impl Guard for AuthGuard {
-    async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
+impl ProofGuard for AuthGuard {
+    type Proof = AuthUser;
+
+    async fn check(&self, ctx: &mut GuardContext<'_>) -> Result<AuthUser, HttpError> {
         let token = ctx
             .parts
             .headers
@@ -108,12 +122,9 @@ impl Guard for AuthGuard {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(|| HttpError::unauthorized("missing bearer token"))?;
-        let user = self
-            .tokens
+        self.tokens
             .verify(token)
-            .ok_or_else(|| HttpError::unauthorized("invalid token"))?;
-        ctx.parts.extensions.insert(user);
-        Ok(())
+            .ok_or_else(|| HttpError::unauthorized("invalid token"))
     }
 }
 
@@ -124,15 +135,21 @@ struct AdminOnly;
 struct AdminGuard;
 
 impl Guard for AdminGuard {
+    /// 只在 `AdminOnly` 的路由上執行。
+    fn applies(route: &RouteContext) -> bool {
+        route.meta::<AdminOnly>().is_some()
+    }
+
+    /// 讀 AuthGuard 的 proof，所以 AuthGuard 必須先執行。
+    fn requires(guards: &mut RequiredGuards) {
+        guards.proof::<AuthGuard>();
+    }
+
     async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
-        if ctx.route.meta::<AdminOnly>().is_none() {
-            return Ok(());
+        if !ctx.proof::<AuthGuard>()?.admin {
+            return Err(HttpError::forbidden("administrators only"));
         }
-        match ctx.parts.extensions.get::<AuthUser>() {
-            Some(user) if user.admin => Ok(()),
-            Some(_) => Err(HttpError::forbidden("administrators only")),
-            None => Err(HttpError::unauthorized("authentication required")),
-        }
+        Ok(())
     }
 }
 
@@ -143,8 +160,8 @@ struct AccountController;
 #[routes]
 impl AccountController {
     #[get("/me")]
-    fn me(&self, user: AuthUser) -> String {
-        user.name
+    fn me(&self, user: CurrentUser) -> String {
+        user.name.clone()
     }
 
     #[delete("/{name}")]
@@ -172,6 +189,8 @@ assert_eq!(client.delete("/accounts/carol").bearer("admin-token").await.text(), 
 # }
 ```
 
+路由表也記錄 `applies` 的結果：`RouteInfo::guards()` 只列出在那條路由上會執行的 guard，OpenAPI 文件依此決定哪些路由有 guard 的安全性方案與錯誤回應。
+
 ### 註冊與解析
 
 | 範圍 | 寫法 |
@@ -193,42 +212,45 @@ hornero 解析 guard 實例的規則和一般依賴相同：如果 controller �
 
 guard 在路由比對之後執行，所以可以用 `Path::<T>::from_request_parts(ctx.parts, &())` 讀路徑參數。參數不合格時，和 handler 一樣回 400。`examples/ledger` 的 `GroupGuard` 就是這樣檢查呼叫者是不是路徑上那個群組的成員。
 
-guard 讀過的參數，handler 仍然要 extract：
+guard 讀過的參數，handler 不必再 extract：
 
-- **依位置取參數**（純量或 tuple）時，必須取到路徑上的全部參數，否則 axum 在執行時拒絕這個 request，文件也會產生 warning。用不到的參數名稱以 `_` 開頭即可。
-- **具名的 struct** 依名字對應，可以只取需要的欄位。它要 `#[derive(Deserialize, IntoParams)]` 並加上 `#[into_params(parameter_in = Path)]`。缺點是 handler 沒取的參數，在文件裡只能記成字串。
+- **guard 描述它讀的參數**：實作 `hornero::openapi::ApiParams`，指向一個 `IntoParams` 型別。它守的每條路由，文件都會記下這些參數的型別與說明。沒有描述、handler 也沒取的路徑參數，文件只能記成字串，並產生 warning。
+- **handler 要的值從 proof 拿**：讓 guard 成為 `ProofGuard`，把讀到的值放進 proof，handler 從 `Guarded<G>` 讀，路徑參數就只有一個來源。
+- **handler 自己取參數時**，依位置取（純量或 tuple）必須取到路徑上的全部參數，否則 axum 在執行時拒絕這個 request；用不到的參數寫成 `_`。具名的 struct 依名字對應，可以只取需要的欄位。
 
 ```rust
 use hornero::axum::extract::FromRequestParts;
-use hornero::openapi::{IntoParams, OpenApiConfig, document, warnings};
+use hornero::openapi::{ApiParams, IntoParams, OpenApiConfig, document, warnings};
 use hornero::prelude::*;
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
 struct BoardPath {
+    /// The board's id.
     board_id: u32,
 }
 
-/// 只讓人進入 board 1。
+/// 只讓人進入 board 1；proof 是 board 的 id。
 #[derive(Injectable)]
 struct BoardGuard;
 
-impl Guard for BoardGuard {
-    async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
+impl ProofGuard for BoardGuard {
+    type Proof = u32;
+
+    async fn check(&self, ctx: &mut GuardContext<'_>) -> Result<u32, HttpError> {
         let Path(BoardPath { board_id }) =
             Path::<BoardPath>::from_request_parts(ctx.parts, &()).await?;
         if board_id != 1 {
             return Err(HttpError::not_found(format!("board {board_id} not found")));
         }
-        Ok(())
+        Ok(board_id)
     }
 }
 
-/// 只取 `id`：依名字對應。
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Path)]
-struct CardPath {
-    id: u32,
+/// 文件從這裡得知 `{board_id}` 是整數。
+impl ApiParams for BoardGuard {
+    type Params = BoardPath;
 }
 
 #[controller("/boards/{board_id}/cards")]
@@ -239,13 +261,14 @@ struct CardController;
 impl CardController {
     // 依位置：board_id 也要取，只是用不到
     #[get("/{id}")]
-    async fn find(&self, Path((_board_id, id)): Path<(u32, u32)>) -> String {
+    async fn find(&self, Path((_, id)): Path<(u32, u32)>) -> String {
         format!("card {id}")
     }
 
-    #[delete("/{id}")]
-    async fn remove(&self, Path(CardPath { id }): Path<CardPath>) -> String {
-        format!("removed card {id}")
+    // board_id 從 proof 拿，handler 沒有取它
+    #[get("/")]
+    async fn list(&self, board: Guarded<BoardGuard>) -> String {
+        format!("cards of board {}", *board)
     }
 }
 
@@ -257,7 +280,7 @@ struct BoardModule;
 let app = hornero_testing::TestApp::new(BoardModule).build().await.unwrap();
 let client = app.client();
 assert_eq!(client.get("/boards/1/cards/7").await.text(), "card 7");
-assert_eq!(client.delete("/boards/1/cards/7").await.text(), "removed card 7");
+assert_eq!(client.get("/boards/1/cards").await.text(), "cards of board 1");
 assert_eq!(client.get("/boards/2/cards/7").await.status(), StatusCode::NOT_FOUND);
 assert_eq!(client.get("/boards/x/cards/7").await.status(), StatusCode::BAD_REQUEST);
 
@@ -265,17 +288,15 @@ let routes = Hornero::new(BoardModule).routes().unwrap();
 let config = OpenApiConfig::new("Boards", "1.0");
 assert!(warnings(&routes, &config).is_empty());
 let doc = serde_json::to_value(document(&routes, &config)).unwrap();
-let card = &doc["paths"]["/boards/{board_id}/cards/{id}"];
-assert_eq!(card["get"]["parameters"][0]["schema"]["type"], "integer");
-// `remove` 沒有取 board_id，所以文件只能把它記成字串
-assert_eq!(card["delete"]["parameters"][0]["schema"]["type"], "string");
-assert_eq!(card["delete"]["parameters"][1]["schema"]["type"], "integer");
+let board_id = &doc["paths"]["/boards/{board_id}/cards"]["get"]["parameters"][0];
+assert_eq!(board_id["schema"]["type"], "integer");
+assert_eq!(board_id["description"], "The board's id.");
 # }
 ```
 
 ### 全域 guard 與公開路由
 
-把驗證設成全域，再用 metadata 標出公開的路由。這裡用 `Hornero::guard` 註冊；在 `AppModule` 的 `providers` 寫 `AppGuard<ApiKeyGuard>` 效果相同：
+把驗證設成全域，再用 metadata 標出公開的路由，讓 guard 的 `applies` 排除它們。這裡用 `Hornero::guard` 註冊；在 `AppModule` 的 `providers` 寫 `AppGuard<ApiKeyGuard>` 效果相同：
 
 ```rust
 use hornero::prelude::*;
@@ -287,10 +308,11 @@ struct Public;
 struct ApiKeyGuard;
 
 impl Guard for ApiKeyGuard {
+    fn applies(route: &RouteContext) -> bool {
+        route.meta::<Public>().is_none()
+    }
+
     async fn can_activate(&self, ctx: &mut GuardContext<'_>) -> Result<(), HttpError> {
-        if ctx.route.meta::<Public>().is_some() {
-            return Ok(());
-        }
         match ctx.parts.headers.get("x-api-key") {
             Some(key) if key == "secret" => Ok(()),
             _ => Err(HttpError::unauthorized("missing or invalid api key")),
@@ -327,6 +349,9 @@ struct AppModule;
 # #[tokio::main(flavor = "current_thread")]
 # async fn main() {
 let hornero = Hornero::new(AppModule).guard::<ApiKeyGuard>();
+let routes = hornero.routes().unwrap();
+let health = routes.iter().find(|route| route.controller() == "HealthController").unwrap();
+assert!(health.guards().is_empty(), "the guard does not apply to it");
 
 let app = hornero_testing::TestApp::from_hornero(hornero).build().await.unwrap();
 let client = app.client();
@@ -335,6 +360,8 @@ assert_eq!(client.get("/reports").await.status(), StatusCode::UNAUTHORIZED);
 assert_eq!(client.get("/reports").header("x-api-key", "secret").await.status(), StatusCode::OK);
 # }
 ```
+
+`applies` 只看路由的靜態資訊（method、路徑、metadata），在建立應用時決定。`can_activate` 裡判斷 metadata 也能達到同樣的效果，但路由表與文件就看不出來這條路由其實不需要驗證。
 
 ## Metadata
 
@@ -467,6 +494,7 @@ pub trait ExceptionFilter: Send + Sync + 'static {
 Rust 沒有 exception。guard、interceptor、extractor 與 handler 用 `?` 拋出 domain error，exception filter 依型別把它轉成 `HttpError`：
 
 - **依錯誤型別處理**：`?` 把任何 `std::error::Error` 轉成拋出的 `HttpError`，原始錯誤保留為 source。filter 宣告 `type Error`，只收到這個型別的錯誤，`catch` 拿到的就是 `&TodoError`。完整範例見 [錯誤處理](08-errors.md#domain-error)。
+- **狀態碼寫在錯誤型別上**：大多數 filter 只是把每個 variant 對應到一個狀態碼。`#[derive(ErrorStatus)]` 讓錯誤型別自己宣告，再註冊 `AppFilter<StatusFilter<E>>`，見 [錯誤處理](08-errors.md#errorstatus狀態碼寫在錯誤型別上)。
 - **每個錯誤由一個 filter 處理**：依序查看 handler 層、controller 層、全域的 filter（同一層依註冊順序；全域的先看 `Hornero::filter::<F>()`，再看模組 `providers` 裡的 `AppFilter<F>`，即 Nest 的 `APP_FILTER`），第一個型別相符的處理它。沒有 filter 處理時是不透露細節的 500，log 會寫出它的型別。
 - **filter 看不到回答**：用狀態碼建構的 `HttpError`（`HttpError::not_found(..)`、`from_boxed`）以及 axum extractor 的 rejection 本身就是回答，直接交給 renderer。
 - **filter 只決定狀態碼與訊息**：回傳的 `HttpError` 帶著的 header 會加在回應上，格式交給 renderer（下一節）。
@@ -657,16 +685,20 @@ let _hornero = Hornero::new(AppModule)
 
 ### 需要依賴的 tower layer
 
-`Hornero::layer` 在應用建立之前就要拿到 layer。layer 需要 provider 時（設定值、資料庫連線池），改用 DI middleware：在建構函式裡建立 layer，在 `handle` 裡把它包在 `next` 外面。axum 的 `Next` 本身就是 tower service，所以任何 tower layer 都能這樣使用：
+`Hornero::layer` 在應用建立之前就要拿到 layer。layer 需要 provider 時（設定值、資料庫連線池），讓一個 provider 實作 `LayerProvider` 建立它，再以 `AppLayer<P>` 註冊在模組的 `providers`：建立應用時，hornero 向它要一次 layer，套在每個路由外面，位置在 `Hornero::layer` 裡面、`CatchPanicLayer` 外面。
+
+<!-- ignore: trait 簽章摘要，真正的定義在 hornero-core -->
+```rust,ignore
+pub trait LayerProvider: Send + Sync + 'static {
+    type Layer: Layer<Route> + Clone + Send + Sync + 'static; // 產生的 service 要能回應 axum 的 request
+    fn layer(&self) -> Self::Layer;
+}
+```
 
 ```rust
 use std::time::Duration;
 
-use hornero::axum::extract::Request;
-use hornero::axum::middleware::Next;
-use hornero::axum::response::Response;
 use hornero::prelude::*;
-use tower::{Layer, ServiceExt};
 use tower_http::timeout::TimeoutLayer;
 
 /// 從設定讀到的值，例如 hornero-config 的一個 section
@@ -674,22 +706,16 @@ struct HttpSettings {
     timeout: Duration,
 }
 
+#[derive(Injectable)]
 struct RequestTimeout {
-    layer: TimeoutLayer,
+    settings: Arc<HttpSettings>,
 }
 
-#[injectable]
-impl RequestTimeout {
-    fn new(settings: Arc<HttpSettings>) -> Self {
-        let layer = TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, settings.timeout);
-        Self { layer }
-    }
-}
+impl LayerProvider for RequestTimeout {
+    type Layer = TimeoutLayer;
 
-impl Middleware for RequestTimeout {
-    async fn handle(&self, req: Request, next: Next) -> Response {
-        let Ok(response) = self.layer.layer(next).oneshot(req).await;
-        response
+    fn layer(&self) -> TimeoutLayer {
+        TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, self.settings.timeout)
     }
 }
 
@@ -709,7 +735,7 @@ impl ReportController {
     controllers = [ReportController],
     providers = [
         value(HttpSettings { timeout: Duration::from_millis(20) }),
-        AppMiddleware<RequestTimeout>,
+        AppLayer<RequestTimeout>,
     ],
 )]
 struct AppModule;
@@ -717,9 +743,14 @@ struct AppModule;
 # #[tokio::main(flavor = "current_thread")]
 # async fn main() {
 let app = hornero_testing::TestApp::new(AppModule).build().await.unwrap();
-assert_eq!(app.client().get("/report").await.status(), StatusCode::REQUEST_TIMEOUT);
+let timeout = app.client().get("/report").await;
+assert_eq!(timeout.status(), StatusCode::REQUEST_TIMEOUT);
+// layer 回的空白錯誤，也會渲染成應用的錯誤格式
+assert_eq!(timeout.header("content-type"), Some("application/problem+json"));
 # }
 ```
+
+**layer 的錯誤。** tower layer 不知道 hornero，它擋下 request 時回的常常是沒有 body 的錯誤狀態碼，例如 `TimeoutLayer` 的 408、限流的 429、session layer 存檔失敗的 500。hornero 在最外層把這種回應交給 renderer 重新渲染，保留 layer 設定的 header，所以 API 的每一個錯誤都是同一個格式。controller handler 自己回傳的空白錯誤（例如 `StatusCode::CONFLICT`）不受影響。mount 的 axum router 回的空白錯誤會重新渲染，因為 hornero 分不出那是 router 裡的 handler 還是 layer 回的；要原樣送出，回應加上 body 或 `Content-Type`。
 
 `examples/ledger` 的 session 也是這樣掛上的：tower-sessions 的 store 需要 DI 建立的連線池（`apps/backend/src/auth/session.rs`）。
 
@@ -728,7 +759,7 @@ assert_eq!(app.client().get("/report").await.status(), StatusCode::REQUEST_TIMEO
 | 需求 | 選擇 |
 |---|---|
 | 擋下沒有權限的 request | Guard |
-| handler 需要已驗證的使用者 | Guard 寫入 extensions，加上 proof extractor |
+| handler 需要已驗證的使用者 | [`ProofGuard`](#proofguard-證明的事)，handler 拿 `Guarded<G>` |
 | handler 需要的資料要靠 provider 取得 | [`Extractor`](06-scopes.md#需要-provider-的-extractor)，只有要求它的 handler 才執行 |
 | 依路由 metadata 決定行為（快取、權限、速率） | Guard 或 Interceptor |
 | 計時、log handler 名稱、修改回應或錯誤 | Interceptor |
@@ -736,4 +767,4 @@ assert_eq!(app.client().get("/report").await.status(), StatusCode::REQUEST_TIMEO
 | 統一錯誤格式 | Renderer（`Hornero::error_renderer::<R>()`） |
 | 需要依賴、與路由無關（API key 驗證、租戶解析） | Middleware |
 | 通用 HTTP 處理（trace、CORS、壓縮、timeout） | tower layer |
-| tower layer，但它需要 provider（設定值、session store） | 把 layer 包在 `next` 外面的 [Middleware](#需要依賴的-tower-layer) |
+| tower layer，但它需要 provider（設定值、session store） | [`AppLayer<P>`](#需要依賴的-tower-layer) |

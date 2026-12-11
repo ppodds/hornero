@@ -1,8 +1,8 @@
 //! Dividing an amount among the participants of a split, in whole cents. Pure functions: the
 //! service checks membership, this checks the arithmetic.
 
-use crate::common::FieldError;
 use crate::entity::SplitMethod;
+use hornero::FieldError;
 
 /// The largest weight of a `shares` split.
 pub const MAX_WEIGHT: i64 = 1000;
@@ -210,7 +210,7 @@ mod tests {
             let errors = split(case.amount, case.method, &parts(&case.participants))
                 .err()
                 .unwrap_or_else(|| panic!("{} was accepted", case.name));
-            let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+            let paths: Vec<&str> = errors.iter().map(|e| e.path()).collect();
             assert_eq!(paths, case.errors, "{}", case.name);
         }
     }

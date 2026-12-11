@@ -1,60 +1,35 @@
-use std::fmt;
-
-use hornero::RouteInfo;
-use hornero::axum::http::StatusCode;
-use hornero::openapi::ApiErrors;
 use hornero::prelude::*;
 use sea_orm::{DbErr, SqlErr};
 use tower_sessions::session;
 
-use super::Public;
-
-/// What can go wrong with accounts and sessions.
-#[derive(Debug)]
+/// What can go wrong with accounts and sessions. The 401s are built without a
+/// `WWW-Authenticate: Bearer` challenge: this API authenticates with a cookie.
+#[derive(Debug, thiserror::Error, ErrorStatus)]
 pub enum AuthError {
-    /// No session cookie, or one for no current session.
+    /// No session cookie, or one for no current session. Only `SessionGuard` raises it, and
+    /// its `ApiErrors` describes the 401 on every route it guards.
+    #[error("log in first")]
+    #[status(401)]
     Unauthenticated,
     /// The same answer for an unknown username and a wrong password.
+    #[error("invalid username or password")]
+    #[status(
+        401,
+        description = "The username or the password is wrong; which one is not said"
+    )]
     InvalidCredentials,
+    #[error("the username \"{0}\" is taken")]
+    #[status(409, description = "The username is taken, in any case")]
     UsernameTaken(String),
+    #[error("password hashing failed")]
+    #[status(500)]
     Hashing(String),
-    Storage(DbErr),
-    Session(session::Error),
-}
-
-impl fmt::Display for AuthError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AuthError::Unauthenticated => f.write_str("log in first"),
-            AuthError::InvalidCredentials => f.write_str("invalid username or password"),
-            AuthError::UsernameTaken(name) => write!(f, "the username \"{name}\" is taken"),
-            AuthError::Hashing(_) => f.write_str("password hashing failed"),
-            AuthError::Storage(_) => f.write_str("account storage failed"),
-            AuthError::Session(_) => f.write_str("session storage failed"),
-        }
-    }
-}
-
-impl std::error::Error for AuthError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            AuthError::Storage(err) => Some(err),
-            AuthError::Session(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<DbErr> for AuthError {
-    fn from(err: DbErr) -> Self {
-        AuthError::Storage(err)
-    }
-}
-
-impl From<session::Error> for AuthError {
-    fn from(err: session::Error) -> Self {
-        AuthError::Session(err)
-    }
+    #[error("account storage failed")]
+    #[status(500)]
+    Storage(#[from] DbErr),
+    #[error("session storage failed")]
+    #[status(500)]
+    Session(#[from] session::Error),
 }
 
 impl AuthError {
@@ -69,71 +44,18 @@ impl AuthError {
     }
 }
 
-/// Maps `AuthError` to a status, for every route: the session guard raises it before any
-/// controller's filters could. Registered with `AppFilter`.
-#[derive(Injectable)]
-pub struct AuthErrorFilter;
-
-impl ExceptionFilter for AuthErrorFilter {
-    type Error = AuthError;
-
-    async fn catch(&self, err: &AuthError, _: &RouteContext) -> HttpError {
-        match err {
-            // Not `HttpError::unauthorized`: it adds `WWW-Authenticate: Bearer`, and this API
-            // authenticates with a cookie.
-            AuthError::Unauthenticated | AuthError::InvalidCredentials => {
-                HttpError::new(StatusCode::UNAUTHORIZED, err.to_string())
-            }
-            AuthError::UsernameTaken(_) => HttpError::conflict(err.to_string()),
-            AuthError::Hashing(_) | AuthError::Storage(_) | AuthError::Session(_) => {
-                HttpError::internal("internal server error")
-            }
-        }
-    }
-}
-
-/// Every route that needs a session documents its 401.
-impl ApiErrors for AuthErrorFilter {
-    fn responses(route: &RouteInfo) -> Vec<(u16, &'static str)> {
-        if route.meta::<Public>().is_some() {
-            return Vec::new();
-        }
-        vec![(401, "Not logged in, or the session has expired")]
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use hornero::axum::http::Method;
+    use hornero::axum::http::StatusCode;
 
     use super::*;
 
-    /// What the filter answers `err` with, on any route.
-    async fn answer(err: &AuthError) -> HttpError {
-        AuthErrorFilter
-            .catch(err, &RouteContext::new(Method::GET, "/"))
-            .await
-    }
-
-    #[tokio::test]
-    async fn errors_map_to_their_statuses() {
-        for (err, status) in [
-            (AuthError::Unauthenticated, StatusCode::UNAUTHORIZED),
-            (AuthError::InvalidCredentials, StatusCode::UNAUTHORIZED),
-            (AuthError::UsernameTaken("al".into()), StatusCode::CONFLICT),
-            (
-                AuthError::Hashing("x".into()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-        ] {
-            let mapped = answer(&err).await;
-            assert_eq!(mapped.status(), status, "{err:?}");
-            assert!(
-                mapped.headers().get("www-authenticate").is_none(),
-                "a cookie API asks for no bearer token"
-            );
+    #[test]
+    fn a_cookie_api_asks_for_no_bearer_token() {
+        for err in [AuthError::Unauthenticated, AuthError::InvalidCredentials] {
+            let answer = err.answer();
+            assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+            assert!(answer.headers().get("www-authenticate").is_none());
         }
-        let hidden = answer(&AuthError::Hashing("bad parameters".into())).await;
-        assert_eq!(hidden.message(), "internal server error");
     }
 }

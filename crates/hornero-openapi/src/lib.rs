@@ -15,8 +15,10 @@
 //! * **Summary and description** come from the handler's doc comment, `deprecated` from
 //!   `#[deprecated]`, and the tag from the controller's name.
 //! * **Security** comes from guards implementing [`ApiSecurity`].
-//! * **Error responses** come from the exception filters of each route implementing
-//!   [`ApiErrors`].
+//! * **Error responses** come from `#[raises(..)]` on handlers, and from the guards, extractors
+//!   and exception filters of each route implementing [`ApiErrors`].
+//! * **Path parameters** a handler does not extract come from the guards and extractors of its
+//!   route implementing [`ApiParams`].
 //!
 //! `#[api_response(...)]`, `#[api_body(...)]`, `#[api_tags(...)]` and `#[api_exclude]` fill in
 //! the rest, and [`OpenApiConfig::modify`] edits the finished document.
@@ -49,6 +51,8 @@ mod config;
 mod document;
 mod errors;
 mod module;
+mod params;
+mod rules;
 mod security;
 #[cfg(feature = "swagger-ui")]
 mod ui;
@@ -60,6 +64,7 @@ pub use config::OpenApiConfig;
 pub use document::{document, warnings};
 pub use errors::{ApiErrors, describe_errors};
 pub use module::OpenApiModule;
+pub use params::{ApiParams, describe_params};
 pub use security::{ApiSecurity, SecurityScheme, describe_security};
 
 pub use utoipa;

@@ -59,9 +59,9 @@ use hornero::prelude::*;
 |---|---|
 | `std` | `Arc` |
 | `axum` | `Json`、`Extension`、`Path`、`Query`、`StatusCode`、`IntoResponse`、`Response` |
-| hornero 型別 | `App`、`Hornero`、`Module`、`ModuleDef`、`Scope`、`Qualified`、`RouteContext`、`GuardContext`、`HttpError`、`BoxError`、`Shutdown`、`AppGuard`、`AppInterceptor`、`AppFilter`、`AppMiddleware`、`Extracted` |
-| hornero trait | `Injectable`、`Controller`、`Extractor`、`Guard`、`Interceptor`、`ExceptionFilter`、`ErrorRenderer`、`Middleware`、`Lifecycle` |
-| macro | `Injectable`（derive）、`injectable`、`module`、`controller`、`routes`、`guards`、`interceptors`、`filters`、`meta`、`api_response`、`api_body`、`api_tags`、`api_exclude`、`bind` |
+| hornero 型別 | `App`、`Hornero`、`Module`、`ModuleDef`、`Scope`、`Qualified`、`RouteContext`、`GuardContext`、`RequiredGuards`、`Guarded`、`HttpError`、`FieldError`、`Created`、`BoxError`、`Shutdown`、`AppGuard`、`AppInterceptor`、`AppFilter`、`AppMiddleware`、`AppLayer`、`StatusFilter`、`Extracted` |
+| hornero trait | `Injectable`、`Controller`、`Extractor`、`Guard`、`ProofGuard`、`Interceptor`、`ExceptionFilter`、`ErrorStatus`、`ErrorRenderer`、`Middleware`、`LayerProvider`、`Lifecycle` |
+| macro | `Injectable`（derive）、`ErrorStatus`（derive）、`injectable`、`module`、`controller`、`routes`、`guards`、`interceptors`、`filters`、`meta`、`raises`、`api_response`、`api_body`、`api_tags`、`api_exclude`、`bind` |
 
 `prelude` 刻意不包含較少用到的項目，例如 `ProviderDef`、`Key`、`Dependency`、`Resolver`、`Metadata`、`BootError`、`Problem`；需要時以 `hornero::ProviderDef` 等路徑使用。
 
@@ -477,13 +477,55 @@ error: `#[guards(...)]` must come after `#[controller(...)]`: put `#[controller]
 
 ---
 
+## `#[derive(ErrorStatus)]`
+
+```rust,ignore
+#[derive(Debug, thiserror::Error, ErrorStatus)]
+enum TodoError {
+    #[error("todo {0} not found")]
+    #[status(404, description = "No such todo")]
+    NotFound(u64),
+    #[error("validation failed")]
+    #[status(422, details)]
+    Invalid(Vec<FieldError>),
+    #[error("storage failed")]
+    #[status(500)]
+    Storage(#[from] std::io::Error),
+}
+```
+
+實作 [`ErrorStatus`](hornero-core.md#trait-errorstatusstatusfilter-與-variantstatus)：錯誤的狀態碼寫在型別上，由 `StatusFilter<E>` 轉換。型別要實作 `std::error::Error`（例如用 thiserror）。
+
+| 位置 | 內容 |
+|---|---|
+| enum 的每個 variant | `#[status(code)]`，少寫是編譯錯誤；寫在 enum 本身也是編譯錯誤 |
+| struct | `#[status(code)]` 寫在型別上 |
+
+| 選項 | 說明 |
+|---|---|
+| `code` | 400 到 599 |
+| `description = ".."` | 文件裡這個狀態碼的說明，給 `#[raises]` 使用 |
+| `details` | variant 只有一個欄位時，把它當成 `HttpError::with_details` 的值。422 的欄位必須是 `Vec<FieldError>`（文件記成 `ValidationProblem`）；5xx 不接受，因為 5xx 不送出錯誤的任何內容 |
+
+4xx 的訊息是錯誤的 `Display`；5xx 一律是 `internal server error`，錯誤本身留在 source，寫進 log。
+
+## `#[raises]`
+
+```rust,ignore
+#[delete("/{id}")]
+#[raises(TodoError::NotFound, TodoError::Locked)]
+async fn remove(&self, ..) -> Result<StatusCode, HttpError> { .. }
+```
+
+宣告路由會拋出的錯誤，寫在 handler 或 `#[controller]` 下方，由 `#[routes]` 與 `#[controller]` 讀取。`#[raises(E::Variant, ..)]` 列出指定的 variant，`#[raises(E)]` 是 `E` 的每一個 4xx。路徑也可以：倒數第二段是小寫（模組）時，整個路徑是型別（`#[raises(errors::TodoError)]`），否則最後一段是 variant（`#[raises(crate::errors::TodoError::NotFound)]`）。`E` 要實作 `ErrorStatus`，variant 寫錯是編譯錯誤；這些檢查不需要 `openapi` feature。開啟 `openapi` feature 時，文件列出它們的狀態碼與說明，並在路由上沒有 filter 轉換 `E` 時產生 warning。
+
 ## OpenAPI attribute：`#[api_response]`、`#[api_body]`、`#[api_tags]`、`#[api_exclude]`
 
 補充 `openapi` feature 從簽名推導不出來的部分，對應 Nest 的 `@ApiResponse`、`@ApiBody`、`@ApiTags` 與 `@ApiExcludeEndpoint`。和 enhancer attribute 一樣由 `#[controller]` 與 `#[routes]` 讀取並移除，放錯位置會得到指出正確位置的編譯錯誤。
 
 | attribute | 位置 | 內容 |
 |---|---|---|
-| `#[api_response(status)]` | handler、`#[controller]` 下方 | 一個回應。選項：`description = ".."`、`body = Type`、`content_type = ".."`（需要 `body`，預設 `application/json`） |
+| `#[api_response(status)]` | handler、`#[controller]` 下方 | 一個回應。選項：`description = ".."`、`body = Type`、`content_type = ".."`（需要 `body`，預設 `application/json`）、`replace`（推導出來的說明不列入；handler 上的也蓋過 controller 的，controller 上的保留 handler 自己寫的） |
 | `#[api_body(Type)]` | handler | request body，取代推導的結果。選項：`content_type = ".."`，預設 `application/json` |
 | `#[api_tags("A", "B")]` | handler、`#[controller]` 下方 | 取代預設的 tag（controller 名稱去掉 `Controller`）；handler 層級優先 |
 | `#[api_exclude]` | handler、`#[controller]` 下方 | 不列入文件 |
@@ -493,7 +535,7 @@ error: `#[guards(...)]` must come after `#[controller(...)]`: put `#[controller]
 - 狀態碼必須在 100 到 599 之間，否則編譯錯誤。
 - 沒有 `body` 時，2xx（204 除外）沿用從回傳型別推導的 body，4xx 與 5xx 是 `ProblemDetails`（problem+json），其他沒有 body。
 - 宣告了任何 2xx 時，不再自動加上 200。
-- 寫在 `#[controller]` 下方時套用到每一條路由；handler 自己有同一個狀態碼時以 handler 為準。
+- 寫在 `#[controller]` 下方時套用到每一條路由。成功的狀態碼，handler 自己有同一個時以 handler 為準；錯誤的狀態碼和 guard、extractor、filter、`#[raises]` 推導出來的說明合併，見 [`ApiErrors`](hornero-openapi.md#trait-apierrors)。
 - `description` 預設是狀態碼的標準說明。
 
 ```rust

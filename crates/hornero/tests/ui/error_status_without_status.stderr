@@ -1,0 +1,5 @@
+error: the variant `Storage` needs `#[status(code)]`, such as `#[status(404)]`
+ --> tests/ui/error_status_without_status.rs:7:5
+  |
+7 |     Storage,
+  |     ^^^^^^^

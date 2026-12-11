@@ -4,11 +4,55 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::lifecycle::Hook;
 use crate::util::BoxError;
+
+/// One field a request fails on: an entry of the `errors` of a 422 from
+/// [`HttpError::validation`].
+///
+/// `path` locates the field in the input as garde does, with dots and indices
+/// (`split.shares[1].amount`), and is empty for the input as a whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldError {
+    path: String,
+    message: String,
+}
+
+impl FieldError {
+    /// The field at `path` fails with `message`.
+    pub fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
+    /// The same error in the input that holds this one under `parent`: `value` within `split` is
+    /// `split.value`, `[0]` within `shares` is `shares[0]`, and the whole input within `split` is
+    /// `split`.
+    pub fn within(mut self, parent: &str) -> Self {
+        self.path = match self.path.as_str() {
+            "" => parent.to_owned(),
+            _ if parent.is_empty() => self.path,
+            path if path.starts_with('[') => format!("{parent}{path}"),
+            path => format!("{parent}.{path}"),
+        };
+        self
+    }
+
+    /// Where the field is, such as `split.shares[1].amount`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// What is wrong with it.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
 
 /// An error that renders as an HTTP response. hornero's replacement for Nest's `HttpException`.
 ///
@@ -77,6 +121,14 @@ impl HttpError {
     /// 422 Unprocessable Entity.
     pub fn unprocessable(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+    }
+
+    /// 422 "validation failed", listing what is wrong with each field under `errors`: the answer
+    /// `Valid<E>` gives when validation fails, for a service that finds out later (a payer who is
+    /// not a member, shares that do not add up) to answer the same way.
+    pub fn validation(errors: impl IntoIterator<Item = FieldError>) -> Self {
+        Self::unprocessable("validation failed")
+            .with_details(errors.into_iter().collect::<Vec<_>>())
     }
 
     /// 500 Internal Server Error.
@@ -607,6 +659,19 @@ pub enum Problem {
         /// What is wrong with the route.
         reason: String,
     },
+    /// A route takes the proof of a [`ProofGuard`](crate::ProofGuard) that does not run before
+    /// what takes it: a handler's [`Guarded<G>`](crate::Guarded) parameter, or a guard that
+    /// [`requires`](crate::Guard::requires) it.
+    MissingGuard {
+        /// The handler, as `Controller::method`.
+        handler: String,
+        /// Short type name of the guard whose proof is taken.
+        guard: String,
+        /// What takes the proof, such as `its parameter `Guarded<SessionGuard>``.
+        required_by: String,
+        /// How to fix it.
+        hint: String,
+    },
     /// Two handlers serve the same method and path.
     DuplicateRoute {
         /// The HTTP method.
@@ -665,6 +730,7 @@ impl Problem {
             Problem::UnusedOverride { .. } => "unused override",
             Problem::InvalidProvider { .. } => "invalid provider",
             Problem::InvalidRoute { .. } => "invalid route",
+            Problem::MissingGuard { .. } => "missing guard",
             Problem::DuplicateRoute { .. } => "duplicate route",
             Problem::Construction { .. } => "provider construction failed",
             Problem::Hook { .. } => "lifecycle hook failed",
@@ -820,6 +886,18 @@ impl Problem {
                 writeln!(f, "{INDENT}hint: {hint}")
             }
             Problem::InvalidRoute { handler, reason } => writeln!(f, "{INDENT}{handler} {reason}."),
+            Problem::MissingGuard {
+                handler,
+                guard,
+                required_by,
+                hint,
+            } => {
+                writeln!(
+                    f,
+                    "{INDENT}{handler}: {required_by} takes the proof of `{guard}`, but `{guard}` does not run before it on this route."
+                )?;
+                writeln!(f, "{INDENT}hint: {hint}.")
+            }
             Problem::DuplicateRoute {
                 method,
                 path,
@@ -974,6 +1052,32 @@ mod tests {
         let err = HttpError::not_found("gone");
         assert!(err.source().is_none());
         assert!(err.downcast_ref::<DiskFull>().is_none());
+    }
+
+    #[test]
+    fn field_errors_nest_under_their_parent() {
+        assert_eq!(
+            FieldError::new("amount", "m").within("split").path(),
+            "split.amount"
+        );
+        assert_eq!(
+            FieldError::new("[1]", "m").within("shares").path(),
+            "shares[1]"
+        );
+        assert_eq!(FieldError::new("", "m").within("split").path(), "split");
+        assert_eq!(FieldError::new("amount", "m").within("").path(), "amount");
+    }
+
+    #[test]
+    fn validation_errors_list_their_fields() {
+        let err = HttpError::validation([FieldError::new("payer_id", "is not a member")]);
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let problem = err.to_problem();
+        assert_eq!(problem["detail"], "validation failed");
+        assert_eq!(
+            problem["errors"],
+            json!([{ "path": "payer_id", "message": "is not a member" }])
+        );
     }
 
     #[test]

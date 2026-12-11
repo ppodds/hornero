@@ -17,6 +17,7 @@ help: the trait `Injectable` is not implemented for `Plain`
             AppFilter<F>
             AppGuard<G>
             AppInterceptor<I>
+            AppLayer<P>
             AppMiddleware<M>
             Qualified<T, Q>
   = note: required for `Plain` to implement `Provide`

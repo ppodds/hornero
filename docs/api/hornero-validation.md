@@ -12,6 +12,8 @@ garde = { version = "0.23", features = ["derive"] }   # derive macro 產生的�
 |---|---|
 | [`Valid<E>`](#valide) | 包住 extractor，驗證它取出的值 |
 | [`Validated`](#trait-validated) | 可以被 `Valid` 包住的 extractor |
+| [`field_errors`](#field_errors) | 把 garde 的 `Report` 轉成 `FieldError` 的清單 |
+| [`ValidationDoc`](#derivevalidationdoc) | `openapi` feature：把 garde 的規則寫進 OpenAPI 文件 |
 | `garde` | re-export 的 garde crate |
 
 使用方式見 [驗證](../guide/11-validation.md)。
@@ -50,7 +52,41 @@ where E: FromRequestParts<S> + Validated, <E::Target as Validate>::Context: Defa
 | 內層 extractor 的 rejection 不是錯誤狀態（例如 `Redirect`） | 原樣送出 |
 
 內層的 rejection 以 [`HttpError::from_rejection`](hornero-core.md#httperror) 讀取，和 hornero 讀取 handler 參數的 rejection 是同一段邏輯。
-兩者都是 `HttpError`：在 controller 路由上由應用的 [renderer](hornero-core.md#errorrenderer) 渲染（預設 problem+json），在 mount 的 axum router 裡渲染成 problem+json。`errors` 的每一筆是 `{ "path": "...", "message": "..." }`，巢狀欄位的 path 像 `address.city` 或 `tags[0]`。
+兩者都是 `HttpError`：在 controller 路由上由應用的 [renderer](hornero-core.md#errorrenderer) 渲染（預設 problem+json），在 mount 的 axum router 裡渲染成 problem+json。驗證失敗是 [`HttpError::validation`](hornero-core.md#httperror)：`errors` 的每一筆是 [`FieldError`](hornero-core.md#fielderror) `{ "path": "...", "message": "..." }`，巢狀欄位的 path 像 `address.city` 或 `tags[0]`。
+
+---
+
+## `field_errors`
+
+```rust,ignore
+pub fn field_errors(report: &garde::Report) -> Vec<FieldError>;
+```
+
+garde 的驗證結果，每個欄位錯誤一筆 [`FieldError`](hornero-core.md#fielderror)，依 path 排序：和 `Valid` 的 422 相同的內容。給自己呼叫 `validate()` 的程式，用 `HttpError::validation(field_errors(&report))` 回應同樣的 422。
+
+---
+
+## `#[derive(ValidationDoc)]`
+
+```toml
+hornero-validation = { path = "crates/hornero-validation", features = ["openapi"] }
+```
+
+開啟 `openapi` feature（它也開啟 hornero 的 `openapi`）時可用。讀 struct 欄位上的 `#[garde(..)]`，讓 OpenAPI 文件寫出同樣的限制：handler 的 `Valid<Json<T>>`、`Valid<Form<T>>` 加到 `T` 的 schema，`Valid<Query<T>>` 加到參數。限制的值在產生文件時計算，所以可以用常數。
+
+| `#[garde(..)]` | JSON Schema |
+|---|---|
+| `length(chars, min, max)`，字串 | `minLength`、`maxLength` |
+| `length(min, max)`，集合 | `minItems`、`maxItems` |
+| `range(min, max)`，數字 | `minimum`、`maximum` |
+| `pattern(..)` | `pattern`；字面值或 garde 接受的 static regex |
+| `email`、`url` | `format`：`email`、`uri` |
+| `inner(..)` | `Option` 的值，或陣列的元素 |
+| `dive` | 那個欄位型別的規則；它也要 derive `ValidationDoc` |
+
+其他規則（`custom`、`ascii`、`if` 等）不寫進文件。產生 [warning](hornero-openapi.md#document-與-warnings) 的情況：字串的 `length` 不是 `chars` 模式（JSON Schema 以字元計算）、規則套在 `$ref` 的欄位上、schema 找不到欄位（例如用了 serde 以外的改名方式），以及 `#[schema]` 或 `#[param]` 已經寫了不同的值，此時文件以規則為準。欄位名稱依 serde 的 `rename` 與 `rename_all`；`skip`、`skip_deserializing` 與 `flatten` 的欄位略過。
+
+範例見 [驗證](../guide/11-validation.md#規則寫進-openapi-文件validationdoc)。
 
 ---
 

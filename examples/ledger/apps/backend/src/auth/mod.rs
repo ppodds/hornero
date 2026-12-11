@@ -14,16 +14,11 @@ pub mod password;
 pub mod service;
 pub mod session;
 
-use std::ops::Deref;
-
-use hornero::axum::extract::FromRequestParts;
-use hornero::axum::http::request::Parts;
 use hornero::prelude::*;
 use serde::Deserialize;
 
 use self::controller::AuthController;
-use self::dto::User;
-use self::error::{AuthError, AuthErrorFilter};
+use self::error::AuthError;
 use self::guard::SessionGuard;
 use self::password::Passwords;
 use self::service::AuthService;
@@ -51,33 +46,9 @@ pub struct PasswordConfig {
 /// Route metadata: `#[meta(Public)]` routes need no session.
 pub struct Public;
 
-/// The logged-in user. Taking it as a handler argument is proof the request has a session:
-/// only [`SessionGuard`] puts one in the request.
-#[derive(Clone, Debug)]
-pub struct CurrentUser(pub User);
-
-impl Deref for CurrentUser {
-    type Target = User;
-
-    fn deref(&self) -> &User {
-        &self.0
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
-    type Rejection = HttpError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, HttpError> {
-        parts
-            .extensions
-            .get::<CurrentUser>()
-            .cloned()
-            .ok_or_else(|| {
-                // Only a `Public` route can get here; asking it for a user is a bug.
-                HttpError::raise(AuthError::Unauthenticated)
-            })
-    }
-}
+/// The logged-in user, which [`SessionGuard`] proves: a handler taking it runs only on routes
+/// that need a session, which the bootstrap checks.
+pub type CurrentUser = Guarded<SessionGuard>;
 
 #[module(
     imports = [GroupModule],
@@ -86,11 +57,9 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
         AuthService,
         Passwords,
         Sessions,
-        AppMiddleware<Sessions>,
-        SessionGuard,
+        AppLayer<Sessions>,
         AppGuard<SessionGuard>,
-        AuthErrorFilter,
-        AppFilter<AuthErrorFilter>,
+        AppFilter<StatusFilter<AuthError>>,
     ],
 )]
 pub struct AuthModule;

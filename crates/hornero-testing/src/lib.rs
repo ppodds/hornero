@@ -27,7 +27,7 @@ use bytes::Bytes;
 use cookie_store::{CookieStore, RawCookie};
 use hornero::{
     App, BootError, ErrorRenderer, ExceptionFilter, Extractor, Guard, Hornero, Interceptor,
-    Middleware, Module, ProviderDef, ShutdownError,
+    Middleware, Module, ProofGuard, ProviderDef, ShutdownError,
 };
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
@@ -139,6 +139,13 @@ impl TestAppBuilder {
     /// Replaces every use of the guard `G` with `guard`.
     pub fn override_guard<G: 'static>(mut self, guard: impl Guard) -> Self {
         self.hornero = self.hornero.override_guard::<G>(guard);
+        self
+    }
+
+    /// Replaces every use of the [`ProofGuard`] `G` with a guard that lets every request through
+    /// with `proof`, which handlers receive as `Guarded<G>`.
+    pub fn override_proof<G: ProofGuard>(mut self, proof: G::Proof) -> Self {
+        self.hornero = self.hornero.override_proof::<G>(proof);
         self
     }
 

@@ -6,14 +6,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# `#[derive(ValidationDoc)]`: the garde rules in the OpenAPI document.
+openapi = ["hornero/openapi", "dep:hornero-validation-macros"]
+
 [dependencies]
 axum.workspace = true
 garde.workspace = true
 hornero.workspace = true
-serde_json.workspace = true
+hornero-validation-macros = { workspace = true, optional = true }
 
 [dev-dependencies]
 http.workspace = true
 hornero-testing.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+utoipa.workspace = true
+
+[[test]]
+name = "validation_doc"
+required-features = ["openapi"]

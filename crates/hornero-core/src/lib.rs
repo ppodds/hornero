@@ -19,14 +19,17 @@ pub use di::key::Key;
 pub use di::module::{Identity, Module, ModuleDef, ModuleKey, Provide};
 pub use di::provider::{FactoryFn, ProviderDef};
 pub use di::resolver::Resolver;
-pub use error::{BootError, HttpError, Problem, ShutdownError};
+pub use error::{BootError, FieldError, HttpError, Problem, ShutdownError};
 pub use lifecycle::{Hook, Lifecycle, Shutdown};
 pub use util::{BoxError, BoxFuture};
 pub use web::controller::{Controller, ControllerAttrs, ControllerDef, RouteDef};
-pub use web::enhancer::{AppFilter, AppGuard, AppInterceptor, AppMiddleware};
+pub use web::created::Created;
+pub use web::enhancer::{
+    AppFilter, AppGuard, AppInterceptor, AppLayer, AppMiddleware, LayerProvider,
+};
 pub use web::extractor::{Extracted, Extractor};
-pub use web::filter::ExceptionFilter;
-pub use web::guard::{Guard, GuardContext};
+pub use web::filter::{ErrorStatus, ExceptionFilter, StatusFilter, VariantStatus};
+pub use web::guard::{Guard, GuardContext, Guarded, ProofGuard, RequiredGuards};
 pub use web::handler::RouteHandler;
 pub use web::interceptor::{CallHandler, Interceptor};
 pub use web::middleware::Middleware;

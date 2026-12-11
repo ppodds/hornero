@@ -1,4 +1,3 @@
-use hornero::axum::http::header::{HeaderName, LOCATION};
 use hornero::prelude::*;
 use hornero_validation::Valid;
 
@@ -6,16 +5,15 @@ use super::dto::{
     CreateGroup, CreateInvite, CreatedInvite, Group, GroupSummary, Invite, InvitePreview, Member,
     UpdateGroup,
 };
-use super::error::GroupErrorFilter;
+use super::error::GroupError;
 use super::invite::InviteService;
 use super::service::GroupService;
-use crate::access::{GroupGuard, Membership, OwnerOnly};
+use crate::access::{GroupGuard, GroupMember, OwnerOnly};
 use crate::auth::CurrentUser;
 
 /// `/groups`: the caller's groups. The routes of one group run `GroupGuard` each, as the
 /// collection routes have no group to guard.
 #[controller("/groups")]
-#[filters(GroupErrorFilter)]
 #[api_tags("Groups")]
 pub struct GroupController {
     groups: Arc<GroupService>,
@@ -36,26 +34,21 @@ impl GroupController {
     ///
     /// The caller becomes its owner, and the group starts with the default categories.
     #[post("/")]
-    #[api_response(201, description = "The created group; `Location` is its URL")]
+    #[api_response(201, description = "The created group")]
     async fn create(
         &self,
         me: CurrentUser,
         Valid(Json(input)): Valid<Json<CreateGroup>>,
-    ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<Group>), HttpError> {
+    ) -> Result<Created<Group>, HttpError> {
         let group = self.groups.create(me.id, input).await?;
-        let location = crate::location("groups", group.id);
-        Ok((StatusCode::CREATED, [(LOCATION, location)], Json(group)))
+        Ok(Created::child(group.id, group))
     }
 
     /// Finds one group, with its members.
     #[get("/{group_id}")]
     #[guards(GroupGuard)]
-    async fn find_one(
-        &self,
-        Path(group_id): Path<i32>,
-        me: Membership,
-    ) -> Result<Json<Group>, HttpError> {
-        Ok(Json(self.groups.get(group_id, me.user_id()).await?))
+    async fn find_one(&self, me: GroupMember) -> Result<Json<Group>, HttpError> {
+        Ok(Json(self.groups.get(me.group_id, me.user_id()).await?))
     }
 
     /// Renames a group.
@@ -64,8 +57,7 @@ impl GroupController {
     #[meta(OwnerOnly)]
     async fn update(
         &self,
-        Path(_group_id): Path<i32>,
-        me: Membership,
+        me: GroupMember,
         Valid(Json(input)): Valid<Json<UpdateGroup>>,
     ) -> Result<Json<Group>, HttpError> {
         Ok(Json(self.groups.rename(&me, input).await?))
@@ -78,9 +70,9 @@ impl GroupController {
     #[guards(GroupGuard)]
     #[meta(OwnerOnly)]
     #[api_response(204, description = "Deleted")]
-    #[api_response(409, description = "Some members still owe or are owed money")]
-    async fn remove(&self, Path(group_id): Path<i32>) -> Result<StatusCode, HttpError> {
-        self.groups.delete(group_id).await?;
+    #[raises(GroupError::Unsettled)]
+    async fn remove(&self, me: GroupMember) -> Result<StatusCode, HttpError> {
+        self.groups.delete(me.group_id).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 }
@@ -88,7 +80,6 @@ impl GroupController {
 /// `/groups/{group_id}/members`.
 #[controller("/groups/{group_id}/members")]
 #[guards(GroupGuard)]
-#[filters(GroupErrorFilter)]
 #[api_tags("Members")]
 pub struct MemberController {
     groups: Arc<GroupService>,
@@ -100,18 +91,19 @@ impl MemberController {
     ///
     /// The owner first, then by when they joined.
     #[get("/")]
-    async fn list(&self, Path(group_id): Path<i32>) -> Result<Json<Vec<Member>>, HttpError> {
-        Ok(Json(self.groups.members(group_id).await?))
+    async fn list(&self, me: GroupMember) -> Result<Json<Vec<Member>>, HttpError> {
+        Ok(Json(self.groups.members(me.group_id).await?))
     }
 
     /// Finds one member.
     #[get("/{user_id}")]
-    #[api_response(404, description = "No such member, or no such group for you")]
+    #[raises(GroupError::MemberNotFound)]
     async fn find_one(
         &self,
-        Path((group_id, user_id)): Path<(i32, i32)>,
+        me: GroupMember,
+        Path((_, user_id)): Path<(i32, i32)>,
     ) -> Result<Json<Member>, HttpError> {
-        Ok(Json(self.groups.member(group_id, user_id).await?))
+        Ok(Json(self.groups.member(me.group_id, user_id).await?))
     }
 
     /// Leaves a group, or removes a member from it.
@@ -121,16 +113,16 @@ impl MemberController {
     /// settlements stay.
     #[delete("/{user_id}")]
     #[api_response(204, description = "Left, or removed")]
-    #[api_response(403, description = "Only the owner may remove other members")]
-    #[api_response(404, description = "No such member, or no such group for you")]
-    #[api_response(
-        409,
-        description = "The member still owes or is owed money, or is the owner leaving"
+    #[raises(
+        GroupError::NotOwner,
+        GroupError::MemberNotFound,
+        GroupError::MemberUnsettled,
+        GroupError::OwnerCannotLeave
     )]
     async fn remove(
         &self,
-        Path((_group_id, user_id)): Path<(i32, i32)>,
-        me: Membership,
+        me: GroupMember,
+        Path((_, user_id)): Path<(i32, i32)>,
     ) -> Result<StatusCode, HttpError> {
         self.groups.remove_member(&me, user_id).await?;
         Ok(StatusCode::NO_CONTENT)
@@ -140,7 +132,6 @@ impl MemberController {
 /// `/groups/{group_id}/invites`: the invites members make.
 #[controller("/groups/{group_id}/invites")]
 #[guards(GroupGuard)]
-#[filters(GroupErrorFilter)]
 #[api_tags("Members")]
 pub struct InviteController {
     invites: Arc<InviteService>,
@@ -152,8 +143,8 @@ impl InviteController {
     ///
     /// Newest first. Codes are not stored, so they are not here.
     #[get("/")]
-    async fn list(&self, Path(group_id): Path<i32>) -> Result<Json<Vec<Invite>>, HttpError> {
-        Ok(Json(self.invites.list(group_id).await?))
+    async fn list(&self, me: GroupMember) -> Result<Json<Vec<Invite>>, HttpError> {
+        Ok(Json(self.invites.list(me.group_id).await?))
     }
 
     /// Makes an invite.
@@ -161,16 +152,14 @@ impl InviteController {
     /// Any member may. The response has the code, and is the only one that does: share
     /// `/invite/{code}` with whoever should join.
     #[post("/")]
-    #[api_response(201, description = "The invite, with its code; `Location` is its URL")]
+    #[api_response(201, description = "The invite, with its code")]
     async fn create(
         &self,
-        Path(group_id): Path<i32>,
-        me: Membership,
+        me: GroupMember,
         Valid(Json(input)): Valid<Json<CreateInvite>>,
-    ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<CreatedInvite>), HttpError> {
+    ) -> Result<Created<CreatedInvite>, HttpError> {
         let invite = self.invites.create(&me, input).await?;
-        let location = crate::location(&format!("groups/{group_id}/invites"), invite.id);
-        Ok((StatusCode::CREATED, [(LOCATION, location)], Json(invite)))
+        Ok(Created::child(invite.id, invite))
     }
 
     /// Revokes an invite.
@@ -178,18 +167,11 @@ impl InviteController {
     /// Its creator or the group's owner may. The code stops working at once.
     #[delete("/{id}")]
     #[api_response(204, description = "Revoked")]
-    #[api_response(
-        403,
-        description = "Only the invite's creator or the owner may revoke it"
-    )]
-    #[api_response(
-        404,
-        description = "No such invite in the group, or no such group for you"
-    )]
+    #[raises(GroupError::NotInviteCreator, GroupError::InviteNotFound)]
     async fn remove(
         &self,
-        Path((_group_id, id)): Path<(i32, i32)>,
-        me: Membership,
+        me: GroupMember,
+        Path((_, id)): Path<(i32, i32)>,
     ) -> Result<StatusCode, HttpError> {
         self.invites.revoke(&me, id).await?;
         Ok(StatusCode::NO_CONTENT)
@@ -198,7 +180,6 @@ impl InviteController {
 
 /// `/invites/{code}`: what someone with an invite sees. Any logged-in user may look.
 #[controller("/invites")]
-#[filters(GroupErrorFilter)]
 #[api_tags("Members")]
 pub struct InvitationController {
     invites: Arc<InviteService>,
@@ -208,7 +189,7 @@ pub struct InvitationController {
 impl InvitationController {
     /// Shows where an invite leads.
     #[get("/{code}")]
-    #[api_response(404, description = "The invite is invalid, revoked or expired")]
+    #[raises(GroupError::InvalidInvite)]
     async fn preview(
         &self,
         Path(code): Path<String>,
@@ -223,18 +204,18 @@ impl InvitationController {
         201,
         description = "The caller, now a member; `Location` is their URL in the group"
     )]
-    #[api_response(404, description = "The invite is invalid, revoked or expired")]
-    #[api_response(
-        409,
-        description = "The caller is a member already, or the group is full"
+    #[raises(
+        GroupError::InvalidInvite,
+        GroupError::AlreadyMember,
+        GroupError::GroupFull
     )]
     async fn accept(
         &self,
         Path(code): Path<String>,
         me: CurrentUser,
-    ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<Member>), HttpError> {
+    ) -> Result<Created<Member>, HttpError> {
         let (group_id, member) = self.invites.accept(&code, me.id).await?;
-        let location = crate::location(&format!("groups/{group_id}/members"), me.id);
-        Ok((StatusCode::CREATED, [(LOCATION, location)], Json(member)))
+        let location = format!("/groups/{group_id}/members/{}", me.id);
+        Ok(Created::at(location, member))
     }
 }

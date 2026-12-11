@@ -62,8 +62,8 @@
 
 pub use hornero_core::*;
 pub use hornero_macros::{
-    Injectable, api_body, api_exclude, api_response, api_tags, controller, filters, guards,
-    injectable, interceptors, meta, module, routes,
+    ErrorStatus, Injectable, api_body, api_exclude, api_response, api_tags, controller, filters,
+    guards, injectable, interceptors, meta, module, raises, routes,
 };
 
 /// OpenAPI documents and Swagger UI: the `hornero-openapi` crate, enabled by the `openapi` feature.
@@ -83,10 +83,12 @@ pub mod prelude {
     pub use axum::response::{IntoResponse, Response};
 
     pub use crate::{
-        App, AppFilter, AppGuard, AppInterceptor, AppMiddleware, BoxError, CallHandler, Controller,
-        ErrorRenderer, ExceptionFilter, Extracted, Extractor, Guard, GuardContext, Hornero,
-        HttpError, Identity, Injectable, Interceptor, Lifecycle, Middleware, Module, ModuleDef,
-        Qualified, RouteContext, Scope, Shutdown, api_body, api_exclude, api_response, api_tags,
-        bind, controller, filters, guards, injectable, interceptors, meta, module, routes,
+        App, AppFilter, AppGuard, AppInterceptor, AppLayer, AppMiddleware, BoxError, CallHandler,
+        Controller, Created, ErrorRenderer, ErrorStatus, ExceptionFilter, Extracted, Extractor,
+        FieldError, Guard, GuardContext, Guarded, Hornero, HttpError, Identity, Injectable,
+        Interceptor, LayerProvider, Lifecycle, Middleware, Module, ModuleDef, ProofGuard,
+        Qualified, RequiredGuards, RouteContext, Scope, Shutdown, StatusFilter, api_body,
+        api_exclude, api_response, api_tags, bind, controller, filters, guards, injectable,
+        interceptors, meta, module, raises, routes,
     };
 }

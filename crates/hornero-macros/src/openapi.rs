@@ -17,11 +17,17 @@ use syn::{
 };
 
 /// Attributes `#[routes]` reads on a route method.
-pub(crate) const ROUTE_ATTRIBUTES: &[&str] =
-    &["api_response", "api_body", "api_tags", "api_exclude"];
+pub(crate) const ROUTE_ATTRIBUTES: &[&str] = &[
+    "api_response",
+    "api_body",
+    "api_tags",
+    "api_exclude",
+    "raises",
+];
 
 /// Attributes `#[controller]` reads below itself.
-pub(crate) const CONTROLLER_ATTRIBUTES: &[&str] = &["api_response", "api_tags", "api_exclude"];
+pub(crate) const CONTROLLER_ATTRIBUTES: &[&str] =
+    &["api_response", "api_tags", "api_exclude", "raises"];
 
 fn enabled() -> bool {
     cfg!(feature = "openapi")
@@ -33,12 +39,13 @@ fn private() -> TokenStream {
 
 // --- attributes ------------------------------------------------------------------------------
 
-/// `#[api_response(404, description = "..", body = T, content_type = "..")]`
+/// `#[api_response(404, description = "..", body = T, content_type = "..", replace)]`
 struct ApiResponse {
     status: u16,
     description: Option<LitStr>,
     body: Option<Type>,
     content_type: Option<LitStr>,
+    replace: bool,
 }
 
 impl Parse for ApiResponse {
@@ -56,6 +63,7 @@ impl Parse for ApiResponse {
             description: None,
             body: None,
             content_type: None,
+            replace: false,
         };
         while !input.is_empty() {
             input.parse::<Token![,]>()?;
@@ -63,6 +71,10 @@ impl Parse for ApiResponse {
                 break;
             }
             let key: Ident = input.parse()?;
+            if key == "replace" {
+                response.replace = true;
+                continue;
+            }
             input.parse::<Token![=]>()?;
             match key.to_string().as_str() {
                 "description" => response.description = Some(input.parse()?),
@@ -71,7 +83,7 @@ impl Parse for ApiResponse {
                 _ => {
                     return Err(syn::Error::new_spanned(
                         key,
-                        "unknown option; expected `description = \"..\"`, `body = Type` or `content_type = \"..\"`",
+                        "unknown option; expected `description = \"..\"`, `body = Type`, `content_type = \"..\"` or `replace`",
                     ));
                 }
             }
@@ -116,16 +128,23 @@ impl Parse for ApiBody {
 #[derive(Default)]
 pub(crate) struct RouteApi {
     responses: Vec<ApiResponse>,
+    raises: Vec<Raised>,
     body: Option<ApiBody>,
     tags: Option<Vec<LitStr>>,
     exclude: bool,
 }
 
 impl RouteApi {
+    /// Compile-time checks of `#[raises(..)]`, as a block statement.
+    pub(crate) fn checks(&self) -> TokenStream {
+        raises_checks(&self.raises)
+    }
+
     /// Reads one of [`ROUTE_ATTRIBUTES`].
     pub(crate) fn read(&mut self, name: &str, attr: &Attribute) -> syn::Result<()> {
         match name {
             "api_response" => self.responses.push(attr.parse_args()?),
+            "raises" => self.raises.extend(parse_raises(attr)?),
             "api_body" => {
                 if self.body.is_some() {
                     return Err(syn::Error::new_spanned(
@@ -152,6 +171,7 @@ impl RouteApi {
 #[derive(Default)]
 pub(crate) struct ControllerApi {
     responses: Vec<ApiResponse>,
+    raises: Vec<Raised>,
     tags: Option<Vec<LitStr>>,
     exclude: bool,
 }
@@ -161,6 +181,7 @@ impl ControllerApi {
     pub(crate) fn read(&mut self, name: &str, attr: &Attribute) -> syn::Result<()> {
         match name {
             "api_response" => self.responses.push(attr.parse_args()?),
+            "raises" => self.raises.extend(parse_raises(attr)?),
             "api_tags" => self
                 .tags
                 .get_or_insert_with(Vec::new)
@@ -173,10 +194,17 @@ impl ControllerApi {
         Ok(())
     }
 
-    /// `c.meta(ControllerDoc)` for `ControllerAttrs::configure`, if there is anything to say.
+    /// `c.meta(ControllerDoc)` for `ControllerAttrs::configure`, if there is anything to say, after
+    /// the compile-time checks of `#[raises(..)]`.
     pub(crate) fn configure(self) -> TokenStream {
-        if !enabled() || (self.responses.is_empty() && self.tags.is_none() && !self.exclude) {
-            return TokenStream::new();
+        let checks = raises_checks(&self.raises);
+        if !enabled()
+            || (self.responses.is_empty()
+                && self.raises.is_empty()
+                && self.tags.is_none()
+                && !self.exclude)
+        {
+            return checks;
         }
         let private = private();
         let tags = match &self.tags {
@@ -184,10 +212,14 @@ impl ControllerApi {
             None => quote!(::core::option::Option::None),
         };
         let exclude = self.exclude;
-        let responses = if self.responses.is_empty() {
+        let responses = if self.responses.is_empty() && self.raises.is_empty() {
             quote!(::core::option::Option::None)
         } else {
-            let statements = self.responses.into_iter().map(response);
+            let statements = self
+                .responses
+                .into_iter()
+                .map(response)
+                .chain(self.raises.iter().map(raises));
             quote! {{
                 fn responses(__doc: &mut #private::OperationDoc) {
                     #[allow(unused_imports)]
@@ -197,8 +229,101 @@ impl ControllerApi {
                 ::core::option::Option::Some(responses as fn(&mut #private::OperationDoc))
             }}
         };
-        quote!(c.meta(#private::ControllerDoc::new(#tags, #exclude, #responses));)
+        quote! {
+            #checks
+            c.meta(#private::ControllerDoc::new(#tags, #exclude, #responses));
+        }
     }
+}
+
+/// One entry of `#[raises(..)]`: `TodoError::NotFound` names a variant (the path before the last
+/// segment is the type), `TodoError` every 4xx of the type.
+struct Raised {
+    ty: syn::Path,
+    variant: Option<Ident>,
+}
+
+fn parse_raises(attr: &Attribute) -> syn::Result<Vec<Raised>> {
+    let paths = attr.parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)?;
+    if paths.is_empty() {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`#[raises(..)]` names error variants, such as `#[raises(TodoError::NotFound)]`, or a whole `ErrorStatus` type",
+        ));
+    }
+    paths
+        .into_iter()
+        .map(|mut path| {
+            // `TodoError`, `errors::TodoError`, `crate::errors::TodoError`: a type, because what
+            // comes before the last segment is a module (by Rust's naming, lowercase). Otherwise
+            // the last segment is a variant: `TodoError::NotFound`, `errors::TodoError::NotFound`.
+            let names_type = path.segments.len() == 1
+                || path.segments[path.segments.len() - 2]
+                    .ident
+                    .to_string()
+                    .starts_with(|c: char| c.is_ascii_lowercase());
+            if names_type {
+                return Ok(Raised {
+                    ty: path,
+                    variant: None,
+                });
+            }
+            let variant = path
+                .segments
+                .pop()
+                .expect("two segments or more")
+                .into_value();
+            if !variant.arguments.is_none() {
+                return Err(syn::Error::new_spanned(
+                    &variant,
+                    "a variant takes no generic arguments",
+                ));
+            }
+            // `pop` leaves the separator behind.
+            let ty = syn::Path {
+                leading_colon: path.leading_colon,
+                segments: path.segments.into_iter().collect(),
+            };
+            Ok(Raised {
+                ty,
+                variant: Some(variant.ident),
+            })
+        })
+        .collect()
+}
+
+/// `__doc.raises::<E>(..)` for one entry of `#[raises(..)]`.
+fn raises(raised: &Raised) -> TokenStream {
+    let ty = &raised.ty;
+    match &raised.variant {
+        Some(variant) => {
+            let name = variant.to_string();
+            quote!(__doc.raises::<#ty>(&[#name]);)
+        }
+        None => quote!(__doc.raises::<#ty>(&[]);),
+    }
+}
+
+/// Code that fails to compile when an entry of `#[raises(..)]` names a variant that does not
+/// exist, or a type that is not `ErrorStatus`, emitted with or without the `openapi` feature.
+fn raises_checks(raised: &[Raised]) -> TokenStream {
+    if raised.is_empty() {
+        return TokenStream::new();
+    }
+    let checks = raised.iter().map(|raised| {
+        let ty = &raised.ty;
+        let variant = raised.variant.as_ref().map(|variant| {
+            quote!(let _ = |__error: &#ty| ::core::matches!(__error, #ty::#variant { .. });)
+        });
+        quote! {
+            __hornero_raises::<#ty>();
+            #variant
+        }
+    });
+    quote! {{
+        fn __hornero_raises<E: ::hornero::ErrorStatus>() {}
+        #(#checks)*
+    }}
 }
 
 fn parse_tags(attr: &Attribute) -> syn::Result<Vec<LitStr>> {
@@ -220,8 +345,8 @@ fn expect_no_args(attr: &Attribute) -> syn::Result<()> {
 
 // --- `#[derive(Injectable)]` -----------------------------------------------------------------
 
-/// `Injectable::describe`, recording the type's `ApiSecurity` scheme and `ApiErrors` responses
-/// if it has them.
+/// `Injectable::describe`, recording the type's `ApiSecurity` scheme, `ApiErrors` responses and
+/// `ApiParams` if it has them.
 pub(crate) fn describe() -> TokenStream {
     if !enabled() {
         return TokenStream::new();
@@ -231,10 +356,12 @@ pub(crate) fn describe() -> TokenStream {
         fn describe(meta: &mut ::hornero::Metadata) {
             #[allow(unused_imports)]
             use #private::{
-                ErrorsProbe as _, NoErrorsProbe as _, NoSecurityProbe as _, SecurityProbe as _,
+                ApiParamsProbe as _, ErrorsProbe as _, NoApiParamsProbe as _, NoErrorsProbe as _,
+                NoSecurityProbe as _, SecurityProbe as _,
             };
             (&&#private::Probe::<Self>::new()).describe_security_into(meta);
             (&&#private::Probe::<Self>::new()).describe_errors_into(meta);
+            (&&#private::Probe::<Self>::new()).describe_params_into(meta);
         }
     }
 }
@@ -275,6 +402,7 @@ pub(crate) fn route_doc(method: &ImplItemFn, api: RouteApi) -> TokenStream {
 
     let RouteApi {
         responses,
+        raises: raised,
         body,
         tags,
         exclude,
@@ -286,6 +414,7 @@ pub(crate) fn route_doc(method: &ImplItemFn, api: RouteApi) -> TokenStream {
         statements.push(quote!(__doc.body(#content_type, #schema, true);));
     }
     statements.extend(responses.into_iter().map(response));
+    statements.extend(raised.iter().map(raises));
     if let Some(tags) = tags {
         statements.push(quote!(__doc.tags(&[#(#tags),*]);));
     }
@@ -297,8 +426,9 @@ pub(crate) fn route_doc(method: &ImplItemFn, api: RouteApi) -> TokenStream {
         .meta(#private::RouteDoc::new(|__doc: &mut #private::OperationDoc| {
             #[allow(unused_imports)]
             use #private::{
-                NoParamsProbe as _, NoSchemaProbe as _, ParamsProbe as _, SchemaParamsProbe as _,
-                SchemaProbe as _,
+                NoParamRulesProbe as _, NoParamsProbe as _, NoSchemaProbe as _,
+                NoSchemaRulesProbe as _, ParamRulesProbe as _, ParamsProbe as _,
+                SchemaParamsProbe as _, SchemaProbe as _, SchemaRulesProbe as _,
             };
             #(#statements)*
         }))
@@ -312,6 +442,7 @@ fn response(response: ApiResponse) -> TokenStream {
         description,
         body,
         content_type,
+        replace,
     } = response;
     let description = match description {
         Some(description) => quote!(::core::option::Option::Some(#description)),
@@ -326,7 +457,7 @@ fn response(response: ApiResponse) -> TokenStream {
         }
         None => quote!(::core::option::Option::None),
     };
-    quote!(__doc.response(#status, #description, #body);)
+    quote!(__doc.response(#status, #description, #body, #replace);)
 }
 
 /// The summary (first paragraph) and description (the rest) of a doc comment.
@@ -395,6 +526,14 @@ fn describe_argument(ty: &Type, required: bool, out: &mut Vec<TokenStream>) {
                 };
                 let schema = schema(inner);
                 out.push(quote!(__doc.body(#content_type, #schema, #required);));
+                // The rules of a named type, whose schema is a component: generic ones are
+                // inlined.
+                let inner = peel(inner);
+                if is_named(inner) && last_segment(inner).is_some_and(|(_, args)| args.is_empty()) {
+                    out.push(quote!(
+                        __doc.body_rules((&&#private::Probe::<#inner>::new()).schema_rules());
+                    ));
+                }
             }
         }
         "Multipart" => {
@@ -467,6 +606,12 @@ fn describe_return(ty: &Type, out: &mut Vec<TokenStream>) {
                     if let Some(inner) = args.first() {
                         let schema = schema(inner);
                         out.push(quote!(__doc.returns("application/json", #schema);));
+                    }
+                }
+                "Created" => {
+                    if let Some(inner) = args.first() {
+                        let schema = schema(inner);
+                        out.push(quote!(__doc.created("application/json", #schema);));
                     }
                 }
                 "String" if args.is_empty() => {
@@ -563,10 +708,13 @@ fn schema(ty: &Type) -> TokenStream {
     }
 }
 
-/// A `ParamsDoc` expression for the struct `ty` extracted from `location`.
+/// A `ParamsDoc` expression for the struct `ty` extracted from `location`, with its validation
+/// rules.
 fn params(ty: &Type, location: TokenStream) -> TokenStream {
     let private = private();
-    quote!((&&&#private::Probe::<#ty>::new()).params(#location))
+    quote!((&&&#private::Probe::<#ty>::new())
+        .params(#location)
+        .with_rules((&&#private::Probe::<#ty>::new()).param_rules()))
 }
 
 fn any() -> TokenStream {

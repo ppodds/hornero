@@ -1,0 +1,5 @@
+error: a 5xx answers with `internal server error` and sends nothing of the error, so it takes no `details`
+ --> tests/ui/error_status_details_on_5xx.rs:8:19
+  |
+8 |     #[status(500, details)]
+  |                   ^^^^^^^

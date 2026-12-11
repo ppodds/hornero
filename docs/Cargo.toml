@@ -18,10 +18,11 @@ hornero = { workspace = true, features = ["swagger-ui", "multipart"] }
 hornero-config.workspace = true
 hornero-sea-orm = { workspace = true, features = ["sqlite"] }
 hornero-testing.workspace = true
-hornero-validation.workspace = true
+hornero-validation = { workspace = true, features = ["openapi"] }
 sea-orm = { workspace = true, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tower.workspace = true

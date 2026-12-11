@@ -11,7 +11,7 @@ publish = false
 hornero = { workspace = true, features = ["swagger-ui"] }
 hornero-config.workspace = true
 hornero-sea-orm = { workspace = true, features = ["sqlite"] }
-hornero-validation.workspace = true
+hornero-validation = { workspace = true, features = ["openapi"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 garde.workspace = true
 sea-orm = { workspace = true, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-chrono"] }
@@ -20,6 +20,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 utoipa = { workspace = true, features = ["chrono"] }

@@ -56,7 +56,8 @@ pub struct TestAppBuilder { /* ... */ }
 | `fn override_provider<T: ?Sized>(self, value: Arc<T>) -> Self` | 以 `value` 取代 `T` 的 provider，例如 `override_provider::<dyn Repo>(Arc::new(InMemoryRepo::default()))` |
 | `fn override_value<T>(self, value: T) -> Self` | 同上，傳值 |
 | `fn override_with(self, def: ProviderDef) -> Self` | 以任意 `ProviderDef` 取代，例如需要依賴其他 provider 的假物件，或帶 qualifier 的 provider：`override_with(ProviderDef::value(fake).qualified::<Primary>())` |
-| `fn override_guard<G>(self, guard: impl Guard) -> Self` | 以 `guard` 取代所有用到 guard `G` 的地方 |
+| `fn override_guard<G>(self, guard: impl Guard) -> Self` | 以 `guard` 取代所有用到 guard `G` 的地方；`G` 的 `applies` 仍決定它在哪些路由上執行 |
+| `fn override_proof<G: ProofGuard>(self, proof: G::Proof) -> Self` | 以每次都放行、proof 固定是 `proof` 的 guard 取代 [`ProofGuard`](hornero-core.md#trait-proofguard-與-guardedg) `G`，`Guarded<G>` 參數拿到 `proof` |
 | `fn override_interceptor<I>(self, interceptor: impl Interceptor) -> Self` | 同上，interceptor |
 | `fn override_filter<F>(self, filter: impl ExceptionFilter) -> Self` | 同上，exception filter |
 | `fn override_middleware<M>(self, middleware: impl Middleware) -> Self` | 同上，DI middleware：不論在 `Hornero`、模組的 `middlewares` 或 `AppMiddleware<M>` 註冊 |

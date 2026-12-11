@@ -197,7 +197,17 @@ fn bodies_become_references_to_component_schemas() {
 
     let schemas = doc["components"]["schemas"].as_object().unwrap();
     let names: Vec<&str> = schemas.keys().map(String::as_str).collect();
-    assert_eq!(names, ["CreateTodo", "Label", "ProblemDetails", "Todo"]);
+    assert_eq!(
+        names,
+        [
+            "CreateTodo",
+            "FieldError",
+            "Label",
+            "ProblemDetails",
+            "Todo",
+            "ValidationProblem"
+        ]
+    );
     assert_eq!(
         schemas["Todo"]["properties"]["title"]["description"],
         "What to do."
@@ -249,7 +259,8 @@ fn responses_follow_the_return_type_and_api_response() {
     assert_eq!(find_one["404"]["content"], problem);
     assert_eq!(find_one["default"]["content"], problem);
 
-    // An explicit 2xx replaces the 200 and keeps the inferred body; `Valid` adds a 422.
+    // An explicit 2xx replaces the 200 and keeps the inferred body; `Valid` adds a 422, whose
+    // body lists the fields at fault.
     let create = responses("/api/todos", "post");
     assert_eq!(create["200"], Value::Null);
     assert_eq!(create["201"]["description"], "Created");
@@ -257,7 +268,10 @@ fn responses_follow_the_return_type_and_api_response() {
         create["201"]["content"]["application/json"]["schema"],
         json!({ "$ref": "#/components/schemas/Todo" })
     );
-    assert_eq!(create["422"]["content"], problem);
+    assert_eq!(
+        create["422"]["content"],
+        json!({ "application/problem+json": { "schema": { "$ref": "#/components/schemas/ValidationProblem" } } })
+    );
 
     // 204 has no body; a `String` is text.
     let remove = responses("/api/todos/{id}", "delete");
@@ -325,7 +339,7 @@ impl FileController {
     }
 
     #[get("/raw/{*rest}")]
-    async fn raw(&self) -> &'static str {
+    async fn raw(&self, Path(_rest): Path<String>) -> &'static str {
         ""
     }
 
@@ -374,7 +388,7 @@ fn tuple_and_struct_path_parameters_are_named_after_the_path() {
     assert_eq!(named[1]["in"], "path");
     assert_eq!(named[1]["required"], true);
 
-    // A wildcard is a plain parameter in OpenAPI; an unextracted one is a string.
+    // A wildcard is a plain parameter in OpenAPI.
     let raw = &doc["paths"]["/files/raw/{rest}"]["get"]["parameters"];
     assert_eq!(
         raw,
@@ -504,7 +518,7 @@ impl AdminController {
 
     #[get("/health")]
     #[api_tags("Health")]
-    #[api_response(401, description = "Health checks need a probe token")]
+    #[api_response(401, description = "Health checks need a probe token", replace)]
     async fn health(&self) -> &'static str {
         ""
     }
@@ -547,7 +561,8 @@ fn controller_attributes_apply_to_every_route() {
         doc["paths"]["/admin/health"]["get"]["tags"],
         json!(["Health"])
     );
-    // A controller's responses apply to each route, unless the route documents the same status.
+    // A controller's responses apply to each route; `replace` keeps a route's own description
+    // of the same status alone.
     let unauthorized =
         |path: &str| doc["paths"][path]["get"]["responses"]["401"]["description"].clone();
     assert_eq!(unauthorized("/admin/users"), "Not signed in");
@@ -879,8 +894,11 @@ fn exception_filters_document_the_errors_they_answer_with() {
     let doc = json_of(&document(&routes, &config()));
 
     let find = &doc["paths"]["/orders/{id}"]["get"]["responses"];
-    // Both filters document a 404: the controller's is tried first, so it wins.
-    assert_eq!(find["404"]["description"], "No order has this id");
+    // Both filters document a 404: their descriptions are listed in the order they are tried.
+    assert_eq!(
+        find["404"]["description"],
+        "- No order has this id\n- No file has this name"
+    );
     assert_eq!(
         find["404"]["content"]["application/problem+json"]["schema"]["$ref"],
         "#/components/schemas/ProblemDetails"
@@ -893,10 +911,10 @@ fn exception_filters_document_the_errors_they_answer_with() {
         "The order was taken"
     );
 
-    // The handler's own `#[api_response]` wins over a filter's.
+    // The handler's own `#[api_response]` comes first.
     assert_eq!(
         doc["paths"]["/orders/{id}/claim"]["post"]["responses"]["409"]["description"],
-        "Someone else claimed it first"
+        "- Someone else claimed it first\n- The order was taken"
     );
 
     // The global filter documents nothing on `/status`, which has no filter of its own.
@@ -952,9 +970,9 @@ fn types_without_schemas_are_reported_not_rejected() {
 }
 
 /// Hides `Json<T>` from `#[routes]`, which reads only the syntax of the signature.
-type Created<T> = (StatusCode, [(HeaderName, String); 1], Json<T>);
+type Made<T> = (StatusCode, [(HeaderName, String); 1], Json<T>);
 
-fn created() -> Created<Todo> {
+fn created() -> Made<Todo> {
     (
         StatusCode::CREATED,
         [(LOCATION, "/todos/1".to_owned())],
@@ -969,7 +987,7 @@ struct ReturnController;
 impl ReturnController {
     #[post("/alias")]
     #[api_response(201, description = "The created todo")]
-    async fn alias(&self) -> Result<Created<Todo>, HttpError> {
+    async fn alias(&self) -> Result<Made<Todo>, HttpError> {
         Ok(created())
     }
 
@@ -986,7 +1004,7 @@ impl ReturnController {
     /// The body is described, so nothing is missing.
     #[post("/described")]
     #[api_response(201, body = Todo)]
-    async fn described(&self) -> Created<Todo> {
+    async fn described(&self) -> Made<Todo> {
         created()
     }
 
@@ -1019,7 +1037,7 @@ fn success_bodies_hidden_by_the_return_type_are_reported() {
     assert_eq!(
         warnings(&routes, &config()),
         [
-            "POST /returns/alias (ReturnController::alias): the return type `Created<Todo>` is not recognized, so the 201 response has no body; spell out `Json<T>` in the signature, or add `#[api_response(201, body = T)]`",
+            "POST /returns/alias (ReturnController::alias): the return type `Made<Todo>` is not recognized, so the 201 response has no body; spell out `Json<T>` in the signature, or add `#[api_response(201, body = T)]`",
             "GET /returns/opaque (ReturnController::opaque): the return type `impl IntoResponse` is not recognized, so the 200 response has no body; spell out `Json<T>` in the signature, or add `#[api_response(200, body = T)]`",
             "GET /returns/response (ReturnController::response): the return type `Response` is not recognized, so the 200 response has no body; spell out `Json<T>` in the signature, or add `#[api_response(200, body = T)]`",
         ]

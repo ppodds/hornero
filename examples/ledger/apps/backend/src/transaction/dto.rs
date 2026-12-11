@@ -1,6 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use garde::Validate;
 use hornero::openapi::{IntoParams, ToSchema};
+use hornero_validation::ValidationDoc;
 use serde::{Deserialize, Serialize};
 
 use super::split::Part;
@@ -12,7 +13,7 @@ use crate::entity::{Kind, SplitMethod};
 pub const MAX_AMOUNT: i64 = 100_000_000_000;
 
 /// A new transaction.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTransaction {
     /// The category to file it under; the transaction takes the category's kind.
@@ -21,7 +22,7 @@ pub struct CreateTransaction {
     pub category_id: i32,
     /// In minor units (cents): 1 to 100,000,000,000.
     #[garde(range(min = 1, max = MAX_AMOUNT))]
-    #[schema(minimum = 1, maximum = 100_000_000_000_i64, example = 12050)]
+    #[schema(example = 12050)]
     pub amount: i64,
     /// The day the money moved, `YYYY-MM-DD`.
     #[garde(skip)]
@@ -29,7 +30,7 @@ pub struct CreateTransaction {
     /// Up to 200 characters, trimmed; empty when omitted.
     #[serde(default)]
     #[garde(length(chars, max = 200))]
-    #[schema(max_length = 200, example = "Lunch with the team")]
+    #[schema(example = "Lunch with the team")]
     pub note: String,
     /// Who paid the expense, or received the income: a member. The caller when absent.
     #[garde(skip)]
@@ -42,7 +43,7 @@ pub struct CreateTransaction {
 }
 
 /// Changes to a transaction; absent fields stay as they are.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateTransaction {
     /// Moving it to a category of the other kind turns an expense into an income, or back.
@@ -51,7 +52,7 @@ pub struct UpdateTransaction {
     pub category_id: Option<i32>,
     /// In minor units (cents): 1 to 100,000,000,000.
     #[garde(inner(range(min = 1, max = MAX_AMOUNT)))]
-    #[schema(nullable = false, minimum = 1, maximum = 100_000_000_000_i64)]
+    #[schema(nullable = false)]
     pub amount: Option<i64>,
     /// `YYYY-MM-DD`.
     #[garde(skip)]
@@ -59,7 +60,7 @@ pub struct UpdateTransaction {
     pub date: Option<NaiveDate>,
     /// Up to 200 characters, trimmed; an empty string clears it.
     #[garde(inner(length(chars, max = 200)))]
-    #[schema(nullable = false, max_length = 200)]
+    #[schema(nullable = false)]
     pub note: Option<String>,
     /// A member.
     #[garde(skip)]
@@ -74,14 +75,13 @@ pub struct UpdateTransaction {
 
 /// Who shares a transaction, and how. The cents left over by `equal` and `shares` go one each
 /// to the largest remainders, lower user ids first: the shares always add up to the amount.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct SplitInput {
     #[garde(skip)]
     pub method: SplitMethod,
     /// 1 to 50 members of the group, each once.
     #[garde(length(min = 1, max = MAX_MEMBERS), dive)]
-    #[schema(min_items = 1, max_items = 50)]
     pub participants: Vec<ParticipantInput>,
 }
 
@@ -98,7 +98,7 @@ impl SplitInput {
 }
 
 /// One member's part of a split.
-#[derive(Deserialize, Validate, ToSchema)]
+#[derive(Deserialize, Validate, ToSchema, ValidationDoc)]
 #[serde(deny_unknown_fields)]
 pub struct ParticipantInput {
     #[garde(skip)]
@@ -168,7 +168,7 @@ fn default_per_page() -> u64 {
 }
 
 /// Filters, order and page of the transaction list. Every filter is optional, and they combine.
-#[derive(Deserialize, Validate, IntoParams)]
+#[derive(Deserialize, Validate, IntoParams, ValidationDoc)]
 #[into_params(parameter_in = Query)]
 pub struct TransactionQuery {
     /// Only transactions on or after this day.
@@ -185,7 +185,6 @@ pub struct TransactionQuery {
     pub category_id: Option<i32>,
     /// Only transactions whose note contains this text.
     #[garde(inner(length(chars, max = 100)))]
-    #[param(max_length = 100)]
     pub q: Option<String>,
     /// `-date` (newest first) when absent. Ties are broken by id, in the same direction.
     // No `default = ..` here: on an inlined enum, utoipa wraps it in an `allOf` with an object.
@@ -196,12 +195,12 @@ pub struct TransactionQuery {
     /// 1-based.
     #[serde(default = "first_page")]
     #[garde(range(min = 1))]
-    #[param(minimum = 1, default = 1)]
+    #[param(default = 1)]
     pub page: u64,
     /// 1 to 100.
     #[serde(default = "default_per_page")]
     #[garde(range(min = 1, max = 100))]
-    #[param(minimum = 1, maximum = 100, default = 20)]
+    #[param(default = 20)]
     pub per_page: u64,
 }
 

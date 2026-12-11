@@ -124,6 +124,7 @@ impl RouteInfo {
 pub struct EnhancerInfo {
     pub(crate) name: String,
     pub(crate) type_id: TypeId,
+    pub(crate) error_type: Option<TypeId>,
     pub(crate) meta: Metadata,
 }
 
@@ -136,6 +137,12 @@ impl EnhancerInfo {
     /// The `TypeId` of the enhancer type.
     pub fn type_id(&self) -> TypeId {
         self.type_id
+    }
+
+    /// For an exception filter, the `TypeId` of the error type it maps
+    /// ([`ExceptionFilter::Error`](crate::ExceptionFilter::Error)); `None` for other enhancers.
+    pub fn error_type(&self) -> Option<TypeId> {
+        self.error_type
     }
 
     /// Whether the enhancer is a `T`.

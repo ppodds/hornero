@@ -1,19 +1,17 @@
-use hornero::axum::http::header::{HeaderName, LOCATION};
 use hornero::prelude::*;
 use hornero_validation::Valid;
 
 use super::dto::{
     CreateTransaction, Transaction, TransactionPage, TransactionQuery, UpdateTransaction,
 };
-use super::error::TransactionErrorFilter;
+use super::error::TransactionError;
 use super::service::TransactionService;
-use crate::access::{GroupGuard, Membership};
+use crate::access::{GroupGuard, GroupMember};
 
 /// `/groups/{group_id}/transactions`: a paginated, filterable collection resource. Every member
 /// sees every transaction of the group.
 #[controller("/groups/{group_id}/transactions")]
 #[guards(GroupGuard)]
-#[filters(TransactionErrorFilter)]
 #[api_tags("Transactions")]
 pub struct TransactionController {
     transactions: Arc<TransactionService>,
@@ -28,19 +26,21 @@ impl TransactionController {
     #[get("/")]
     async fn list(
         &self,
-        Path(group_id): Path<i32>,
+        me: GroupMember,
         Valid(Query(query)): Valid<Query<TransactionQuery>>,
     ) -> Result<Json<TransactionPage>, HttpError> {
-        Ok(Json(self.transactions.list(group_id, query).await?))
+        Ok(Json(self.transactions.list(me.group_id, query).await?))
     }
 
     /// Finds one transaction.
     #[get("/{id}")]
+    #[raises(TransactionError::NotFound)]
     async fn find_one(
         &self,
-        Path((group_id, id)): Path<(i32, i32)>,
+        me: GroupMember,
+        Path((_, id)): Path<(i32, i32)>,
     ) -> Result<Json<Transaction>, HttpError> {
-        Ok(Json(self.transactions.get(group_id, id).await?))
+        Ok(Json(self.transactions.get(me.group_id, id).await?))
     }
 
     /// Records a transaction.
@@ -48,25 +48,15 @@ impl TransactionController {
     /// Its kind comes from the category: filing it under "Salary" makes it an income. The caller
     /// paid it and every member shares it equally, unless `payer_id` and `split` say otherwise.
     #[post("/")]
-    #[api_response(201, description = "The recorded transaction; `Location` is its URL")]
-    #[api_response(
-        422,
-        description = "A field is invalid; `category_id`, `payer_id` or a participant is not in \
-                       the group; or the split does not add up"
-    )]
+    #[api_response(201, description = "The recorded transaction")]
+    #[raises(TransactionError::Invalid)]
     async fn create(
         &self,
-        Path(group_id): Path<i32>,
-        me: Membership,
+        me: GroupMember,
         Valid(Json(input)): Valid<Json<CreateTransaction>>,
-    ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<Transaction>), HttpError> {
+    ) -> Result<Created<Transaction>, HttpError> {
         let transaction = self.transactions.create(&me, input).await?;
-        let location = crate::location(&format!("groups/{group_id}/transactions"), transaction.id);
-        Ok((
-            StatusCode::CREATED,
-            [(LOCATION, location)],
-            Json(transaction),
-        ))
+        Ok(Created::child(transaction.id, transaction))
     }
 
     /// Changes a transaction.
@@ -75,20 +65,16 @@ impl TransactionController {
     /// `updated_at` moves only when something changed. Settled transactions can change too: the
     /// difference shows up in the balances, for the next settlement.
     #[patch("/{id}")]
-    #[api_response(
-        403,
-        description = "Only whoever recorded it, or the owner, may change it"
-    )]
-    #[api_response(409, description = "Its payer or a participant has left the group")]
-    #[api_response(
-        422,
-        description = "A field is invalid; `category_id`, `payer_id` or a participant is not in \
-                       the group; or the split does not add up"
+    #[raises(
+        TransactionError::NotFound,
+        TransactionError::NotAllowed,
+        TransactionError::FormerMember,
+        TransactionError::Invalid
     )]
     async fn update(
         &self,
-        Path((_group_id, id)): Path<(i32, i32)>,
-        me: Membership,
+        me: GroupMember,
+        Path((_, id)): Path<(i32, i32)>,
         Valid(Json(input)): Valid<Json<UpdateTransaction>>,
     ) -> Result<Json<Transaction>, HttpError> {
         Ok(Json(self.transactions.update(&me, id, input).await?))
@@ -99,15 +85,15 @@ impl TransactionController {
     /// Whoever recorded it and the group's owner may.
     #[delete("/{id}")]
     #[api_response(204, description = "Deleted")]
-    #[api_response(
-        403,
-        description = "Only whoever recorded it, or the owner, may delete it"
+    #[raises(
+        TransactionError::NotFound,
+        TransactionError::NotAllowed,
+        TransactionError::FormerMember
     )]
-    #[api_response(409, description = "Its payer or a participant has left the group")]
     async fn remove(
         &self,
-        Path((_group_id, id)): Path<(i32, i32)>,
-        me: Membership,
+        me: GroupMember,
+        Path((_, id)): Path<(i32, i32)>,
     ) -> Result<StatusCode, HttpError> {
         self.transactions.delete(&me, id).await?;
         Ok(StatusCode::NO_CONTENT)

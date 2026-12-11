@@ -221,7 +221,8 @@ async fn lists_todos() {
 | `override_provider::<T>(Arc<T>)` | 所有 `T` 的 provider；`T` 可以是 `dyn Trait` |
 | `override_value(value)` | 同上，傳值即可 |
 | `override_with(ProviderDef)` | 用任意 provider 定義替換（例如帶有依賴的 factory） |
-| `override_guard::<G>(guard)` | 所有用到 guard `G` 的地方；替換品可以是任何實作 `Guard` 的型別 |
+| `override_guard::<G>(guard)` | 所有用到 guard `G` 的地方；替換品可以是任何實作 `Guard` 的型別。`G` 的 `applies` 仍然決定它在哪些路由上執行 |
+| `override_proof::<G>(proof)` | `ProofGuard` `G`：每次都放行，並讓 `Guarded<G>` 拿到 `proof` |
 | `override_interceptor::<I>(interceptor)` | 同上，interceptor |
 | `override_filter::<F>(filter)` | 同上，exception filter |
 | `override_middleware::<M>(middleware)` | 同上，DI middleware：`Hornero::middleware`、模組的 `middlewares` 與 `AppMiddleware<M>` 都會被替換 |
@@ -256,7 +257,58 @@ async fn overrides_must_replace_something() {
 
 ## 替換 request 資料
 
-`override_guard` 的替換品只決定放不放行。handler 要讀 guard 寫入的資料時（`AuthUser` 這類 proof extractor），替換品也要寫入同樣的資料，否則 proof extractor 會回 401。
+`override_guard` 的替換品只決定放不放行，不會產生 proof：handler 拿 `Guarded<G>` 時，那條路由會回 500，說 `G` 沒有執行。替換 `ProofGuard` 要用 `override_proof`，給它測試要的 proof：
+
+```rust
+use hornero::prelude::*;
+use hornero_testing::TestApp;
+
+#[derive(Clone)]
+struct User {
+    name: String,
+}
+
+struct Sessions;
+
+#[derive(Injectable)]
+struct SessionGuard {
+    sessions: Arc<Sessions>,
+}
+
+impl ProofGuard for SessionGuard {
+    type Proof = User;
+
+    async fn check(&self, _: &mut GuardContext<'_>) -> Result<User, HttpError> {
+        Err(HttpError::unauthorized("no session"))
+    }
+}
+
+#[controller("/me")]
+#[guards(SessionGuard)]
+struct MeController;
+
+#[routes]
+impl MeController {
+    #[get("/")]
+    fn me(&self, user: Guarded<SessionGuard>) -> String {
+        user.name.clone()
+    }
+}
+
+// 沒有註冊 Sessions：替換之後就不需要它了
+#[module(controllers = [MeController])]
+struct AppModule;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let app = TestApp::new(AppModule)
+    .override_proof::<SessionGuard>(User { name: "ada".into() })
+    .build()
+    .await
+    .unwrap();
+assert_eq!(app.client().get("/me").await.text(), "ada");
+# }
+```
 
 `Extractor` 則是直接替換 handler 收到的值，原本的依賴也不再需要：
 

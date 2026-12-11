@@ -219,6 +219,7 @@ async fn an_old_database_stops_the_boot() {
     let config = || DatabaseConfig {
         url: url.clone(),
         max_connections: 1,
+        acquire_timeout_secs: Some(2),
     };
     let boot = || async {
         TestApp::from_hornero(ledger::hornero())
@@ -293,7 +294,7 @@ async fn the_api_documents_itself() {
     assert!(login["responses"]["401"].is_object(), "a wrong password");
     let me = &doc["paths"]["/api/auth/me"]["get"];
     assert_eq!(me["security"], json!([{ "session": [] }]));
-    assert!(me["responses"]["401"].is_object(), "from AuthErrorFilter");
+    assert!(me["responses"]["401"].is_object(), "from SessionGuard");
     assert!(me["responses"].get("404").is_none(), "not a group route");
 
     let create = &doc["paths"]["/api/groups/{group_id}/transactions"]["post"];
@@ -325,13 +326,22 @@ async fn the_api_documents_itself() {
     );
     assert_eq!(group_id["schema"]["type"], "integer");
 
-    // On routes that look something up by id, the feature's 404 covers the group's too.
+    // On routes that look something up by id, the route's 404 and the group's are listed
+    // together: one status, two reasons.
     let remove = &doc["paths"]["/api/groups/{group_id}/categories/{id}"]["delete"];
     assert_eq!(
         remove["responses"]["404"]["description"],
-        "No such category in the group, or no such group for you"
+        "- No such category in the group\n- No such group, or you are not a member of it"
     );
     assert!(remove["responses"]["409"].is_object());
+    // A 422 is a validation problem, whether `garde` or the service found the field.
+    assert_eq!(
+        create["responses"]["422"]["content"]["application/problem+json"]["schema"],
+        json!({ "$ref": "#/components/schemas/ValidationProblem" })
+    );
+    // The guard that reads `{group_id}` documents it, for handlers that do not extract it.
+    let members = &doc["paths"]["/api/groups/{group_id}/members"]["get"];
+    assert_eq!(members["parameters"][0]["schema"]["type"], "integer");
 
     let rename = &doc["paths"]["/api/groups/{group_id}"]["patch"];
     assert!(rename["responses"]["403"].is_object(), "owner only");

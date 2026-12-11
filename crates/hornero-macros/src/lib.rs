@@ -8,6 +8,7 @@
 
 mod controller;
 mod enhancer;
+mod error_status;
 mod injectable;
 mod module;
 mod openapi;
@@ -32,6 +33,36 @@ use proc_macro::TokenStream;
 #[proc_macro_derive(Injectable, attributes(inject))]
 pub fn derive_injectable(input: TokenStream) -> TokenStream {
     injectable::derive(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Implements `ErrorStatus` for a domain error: the status each variant answers with, which
+/// `StatusFilter<E>` maps it to and `#[raises(..)]` documents.
+///
+/// ```ignore
+/// #[derive(Debug, thiserror::Error, ErrorStatus)]
+/// pub enum TodoError {
+///     #[error("todo {0} not found")]
+///     #[status(404, description = "No todo has this id")]
+///     NotFound(u64),
+///
+///     #[error("validation failed")]
+///     #[status(422, details)] // the one field becomes the problem's `errors`
+///     Invalid(Vec<FieldError>),
+///
+///     #[error("todo storage failed")]
+///     #[status(500)]
+///     Storage(#[from] DbErr),
+/// }
+/// ```
+///
+/// Every variant needs `#[status(..)]`; on a struct, it goes on the struct. A 4xx answers with the
+/// error's `Display`, a 5xx with `internal server error`. `description` is for the document; the
+/// status's reason phrase without it.
+#[proc_macro_derive(ErrorStatus, attributes(status))]
+pub fn derive_error_status(input: TokenStream) -> TokenStream {
+    error_status::derive(input.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -142,21 +173,42 @@ pub fn meta(_args: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// A documented response, Nest's `@ApiResponse`: on a route method inside `#[routes]`, or below
-/// `#[controller(...)]` for every route of the controller (a route's own response with the same
-/// status wins). Read with hornero's `openapi` feature.
+/// `#[controller(...)]` for every route of the controller (a route's own 2xx wins over the
+/// controller's). Read with hornero's `openapi` feature.
 ///
 /// ```ignore
 /// #[post("/")]
 /// #[api_response(201, description = "The created todo")]   // the inferred body, under 201
 /// #[api_response(409, description = "The title is taken")]  // a problem+json body
 /// #[api_response(200, body = Vec<Todo>, content_type = "application/json")]
+/// #[api_response(404, description = "Gone", replace)]       // this description only
 /// ```
 ///
 /// Without `body`, a 2xx response (except 204) carries the body inferred from the return type
-/// and a 4xx or 5xx one the problem details schema. Declaring any 2xx replaces the inferred 200.
+/// and a 4xx or 5xx one the problem details schema (`ValidationProblem` for a 422). Declaring any
+/// 2xx replaces the inferred one. An error status's description is merged with what the route's
+/// guards, extractors, filters and `#[raises]` say about it, unless `replace` is given.
 #[proc_macro_attribute]
 pub fn api_response(_args: TokenStream, item: TokenStream) -> TokenStream {
     openapi::misplaced("api_response", item.into()).into()
+}
+
+/// The domain errors a route raises, documented with the status their `ErrorStatus` gives them:
+/// on a route method inside `#[routes]`, or below `#[controller(...)]` for every route of the
+/// controller. Read with hornero's `openapi` feature.
+///
+/// ```ignore
+/// #[patch("/{id}")]
+/// #[raises(TodoError::NotFound, TodoError::Conflict)] // these variants
+/// #[raises(TagError)]                                 // every 4xx of the type
+/// ```
+///
+/// A path names a variant, its last segment the variant's name: a misspelled or removed variant
+/// fails to compile. A single identifier names the whole type. The document warns when none of the
+/// route's exception filters maps a type raised.
+#[proc_macro_attribute]
+pub fn raises(_args: TokenStream, item: TokenStream) -> TokenStream {
+    openapi::misplaced("raises", item.into()).into()
 }
 
 /// The request body of a route when its extractors do not say, Nest's `@ApiBody`: on a route

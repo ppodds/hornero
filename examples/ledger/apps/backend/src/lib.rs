@@ -10,7 +10,7 @@
 //! * [`balance`] – who owes whom, shared by the modules below.
 //! * [`group`], [`category`], [`transaction`], [`report`], [`settlement`] – one feature module
 //!   per resource.
-//! * [`openapi`] – the document's metadata, and what the signatures cannot say (`Location`).
+//! * [`openapi`] – the document's metadata: its description and tags.
 
 pub mod access;
 pub mod app;
@@ -39,9 +39,4 @@ pub fn hornero() -> Hornero {
     Hornero::new(app::AppModule)
         .global_prefix(API_PREFIX)
         .layer(TraceLayer::new_for_http())
-}
-
-/// The URL of a created resource, for the `Location` header of a 201.
-pub(crate) fn location(collection: &str, id: i32) -> String {
-    format!("{API_PREFIX}/{collection}/{id}")
 }

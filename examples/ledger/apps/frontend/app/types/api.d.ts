@@ -650,6 +650,13 @@ export interface components {
             /** Format: date-time */
             expires_at: string;
         };
+        /** @description A field a request fails on. */
+        FieldError: {
+            /** @description Where the field is, with dots and indices (`split.shares[1].amount`); empty for the input as a whole. */
+            path: string;
+            /** @description What is wrong with it. */
+            message: string;
+        };
         /** @description A group and its members. */
         Group: {
             /** Format: int32 */
@@ -796,7 +803,7 @@ export interface components {
             status: number;
             /** @description What went wrong in this occurrence. */
             detail: string;
-            /** @description Details, if any; for a validation failure, a list of `{ path, message }` objects. */
+            /** @description Details, if any; for a validation failure, a list of `FieldError`s. */
             errors?: unknown;
         };
         /** @description A new account. */
@@ -1044,6 +1051,22 @@ export interface components {
             /** @example Bob */
             display_name: string;
         };
+        /** @description A problem details object for a request that failed validation, listing every field at fault. */
+        ValidationProblem: {
+            /** @description A URI identifying the problem type; `about:blank` when the status code says it all. */
+            type: string;
+            /** @description The status code's reason phrase. */
+            title: string;
+            /**
+             * Format: int32
+             * @description The HTTP status code.
+             */
+            status: number;
+            /** @description What went wrong in this occurrence. */
+            detail: string;
+            /** @description What is wrong with each field. */
+            errors: components["schemas"]["FieldError"][];
+        };
     };
     responses: never;
     parameters: never;
@@ -1092,7 +1115,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -1143,7 +1166,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -1264,7 +1287,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The created group; `Location` is its URL */
+            /** @description The created group */
             201: {
                 headers: {
                     /** @description The URL of the created resource */
@@ -1290,7 +1313,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -1309,6 +1332,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -1358,6 +1382,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -1423,6 +1448,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -1475,7 +1501,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -1494,6 +1520,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -1543,6 +1570,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 user_id: number;
             };
@@ -1568,7 +1596,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such member, or no such group for you */
+            /**
+             * @description - No such member in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1593,6 +1624,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 user_id: number;
             };
@@ -1625,7 +1657,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such member, or no such group for you */
+            /**
+             * @description - No such member in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1634,7 +1669,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The member still owes or is owed money, or is the owner leaving */
+            /**
+             * @description - The member still owes or is owed money
+             *     - The owner cannot leave the group
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1659,6 +1697,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -1708,6 +1747,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -1718,7 +1758,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The invite, with its code; `Location` is its URL */
+            /** @description The invite, with its code */
             201: {
                 headers: {
                     /** @description The URL of the created resource */
@@ -1753,7 +1793,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -1772,6 +1812,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -1804,7 +1845,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such invite in the group, or no such group for you */
+            /**
+             * @description - No such invite in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1913,7 +1957,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The caller is a member already, or the group is full */
+            /**
+             * @description - The caller is a member already
+             *     - The group is full
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1941,6 +1988,7 @@ export interface operations {
             };
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -1980,7 +2028,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -1999,6 +2047,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2009,7 +2058,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The created category; `Location` is its URL */
+            /** @description The created category */
             201: {
                 headers: {
                     /** @description The URL of the created resource */
@@ -2053,7 +2102,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2072,6 +2121,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -2097,7 +2147,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such category in the group, or no such group for you */
+            /**
+             * @description - No such category in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2122,6 +2175,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -2145,7 +2199,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such category in the group, or no such group for you */
+            /**
+             * @description - No such category in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2179,6 +2236,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -2208,7 +2266,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such category in the group, or no such group for you */
+            /**
+             * @description - No such category in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2232,7 +2293,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2268,6 +2329,7 @@ export interface operations {
             };
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2307,7 +2369,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2326,6 +2388,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2336,7 +2399,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The recorded transaction; `Location` is its URL */
+            /** @description The recorded transaction */
             201: {
                 headers: {
                     /** @description The URL of the created resource */
@@ -2365,13 +2428,16 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A field is invalid; `category_id`, `payer_id` or a participant is not in the group; or the split does not add up */
+            /**
+             * @description - `category_id`, `payer_id` or a participant is not in the group, or the split does not add up
+             *     - The request failed validation
+             */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2390,6 +2456,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -2415,7 +2482,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such transaction in the group, or no such group for you */
+            /**
+             * @description - No such transaction in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2440,6 +2510,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -2463,7 +2534,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Only whoever recorded it, or the owner, may delete it */
+            /** @description Only whoever recorded it, or the owner, may change or delete it */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2472,7 +2543,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such transaction in the group, or no such group for you */
+            /**
+             * @description - No such transaction in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2506,6 +2580,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -2535,7 +2610,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Only whoever recorded it, or the owner, may change it */
+            /** @description Only whoever recorded it, or the owner, may change or delete it */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2544,7 +2619,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such transaction in the group, or no such group for you */
+            /**
+             * @description - No such transaction in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2562,13 +2640,16 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A field is invalid; `category_id`, `payer_id` or a participant is not in the group; or the split does not add up */
+            /**
+             * @description - `category_id`, `payer_id` or a participant is not in the group, or the split does not add up
+             *     - The request failed validation
+             */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2592,6 +2673,7 @@ export interface operations {
             };
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2631,7 +2713,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2657,6 +2739,7 @@ export interface operations {
             };
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2696,7 +2779,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2726,6 +2809,7 @@ export interface operations {
             };
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2765,7 +2849,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -2784,6 +2868,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2833,6 +2918,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2882,6 +2968,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2931,6 +3018,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
             };
             cookie?: never;
@@ -2941,7 +3029,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The settlement; `Location` is its URL */
+            /** @description The settlement */
             201: {
                 headers: {
                     /** @description The URL of the created resource */
@@ -2970,7 +3058,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The balances changed since `revision`, or nobody owes anybody */
+            /**
+             * @description - The balances changed since `revision`
+             *     - Nobody owes anybody
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2985,7 +3076,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/problem+json": components["schemas"]["ValidationProblem"];
                 };
             };
             /** @description Error */
@@ -3004,6 +3095,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -3029,7 +3121,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such settlement in the group, or no such group for you */
+            /**
+             * @description - No such settlement in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3054,6 +3149,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The group's id. */
                 group_id: number;
                 id: number;
             };
@@ -3086,7 +3182,10 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such settlement in the group, or no such group for you */
+            /**
+             * @description - No such settlement in the group
+             *     - No such group, or you are not a member of it
+             */
             404: {
                 headers: {
                     [name: string]: unknown;

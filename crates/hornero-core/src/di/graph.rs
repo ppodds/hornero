@@ -19,8 +19,10 @@ use crate::app::join_paths;
 use crate::error::{BootError, Problem};
 use crate::lifecycle::Shutdown;
 use crate::util::short_type_name;
-use crate::web::controller::ControllerEntry;
+use crate::web::controller::{ControllerEntry, RouteDef};
 use crate::web::enhancer::{EnhancerKind, EnhancerRef};
+use crate::web::guard::RequiredGuard;
+use crate::web::route::RouteContext;
 use crate::web::routes::{EnhancerInfo, RouteInfo, Routes};
 
 #[derive(Clone, Default)]
@@ -241,61 +243,64 @@ impl Graph {
         self.modules.push(core);
     }
 
-    /// Lists every controller route, with the guards that run for it in the order `assemble`
-    /// runs them, and provides the table from the core module as `Arc<Routes>`.
-    fn add_route_table(&mut self, prefix: &str, global: &GlobalEnhancers) {
-        // Registered on `Hornero` first, then declared by modules: the order they run in.
-        let globals = |registered: &[EnhancerRef], kind: EnhancerKind| -> Vec<EnhancerInfo> {
+    /// The global enhancers, each with the module it is resolved in.
+    pub(crate) fn globals(&self, global: &GlobalEnhancers) -> Globals {
+        // Registered on `Hornero` (resolved in the root module) first, then declared by modules.
+        let of = |registered: &[EnhancerRef], kind: EnhancerKind| -> Vec<(usize, EnhancerRef)> {
             registered
                 .iter()
+                .map(|enhancer| (self.root, enhancer.clone()))
                 .chain(
                     self.app_enhancers
                         .iter()
                         .filter(|(_, enhancer)| enhancer.kind == kind)
-                        .map(|(_, enhancer)| enhancer),
+                        .cloned(),
                 )
-                .map(EnhancerRef::info)
                 .collect()
         };
-        let global_guards = globals(&global.guards, EnhancerKind::Guard);
-        let global_filters = globals(&global.filters, EnhancerKind::Filter);
+        Globals {
+            guards: of(&global.guards, EnhancerKind::Guard),
+            interceptors: of(&global.interceptors, EnhancerKind::Interceptor),
+            filters: of(&global.filters, EnhancerKind::Filter),
+            middlewares: of(&global.middlewares, EnhancerKind::Middleware),
+            layers: of(&[], EnhancerKind::Layer),
+        }
+    }
+
+    /// Lists every controller route, with the guards that run for it in the order `assemble`
+    /// runs them, checks that each route runs the guards whose proofs it takes, and provides the
+    /// table from the core module as `Arc<Routes>`.
+    fn add_route_table(&mut self, prefix: &str, global: &GlobalEnhancers) {
+        let globals = self.globals(global);
+        let info = |enhancers: &[(usize, EnhancerRef)]| -> Vec<EnhancerInfo> {
+            enhancers
+                .iter()
+                .map(|(_, enhancer)| enhancer.info())
+                .collect()
+        };
 
         let mut routes = Vec::new();
-        for module in &self.modules {
+        let mut problems = Vec::new();
+        for (module_index, module) in self.modules.iter().enumerate() {
             for (_, controller) in &module.controllers {
-                let controller_guards: Vec<EnhancerInfo> =
-                    controller.guards.iter().map(EnhancerRef::info).collect();
-                let controller_filters: Vec<EnhancerInfo> =
-                    controller.filters.iter().map(EnhancerRef::info).collect();
                 for route in &controller.routes {
-                    let mut meta = controller.meta.clone();
-                    meta.extend(&route.meta);
+                    let plan = globals.plan(module_index, prefix, controller, route);
+                    problems.extend(plan.missing_proofs(route));
                     routes.push(RouteInfo {
                         method: route.method.clone(),
-                        path: join_paths(&[prefix, &controller.prefix, &route.path]),
+                        path: plan.ctx.path.clone(),
                         controller: controller.name.clone(),
                         handler: route.name,
                         module: module.name.clone(),
-                        meta,
-                        guards: global_guards
-                            .iter()
-                            .cloned()
-                            .chain(controller_guards.iter().cloned())
-                            .chain(route.guards.iter().map(EnhancerRef::info))
-                            .collect(),
-                        // Most specific first, as `RouteChain` tries them.
-                        filters: route
-                            .filters
-                            .iter()
-                            .map(EnhancerRef::info)
-                            .chain(controller_filters.iter().cloned())
-                            .chain(global_filters.iter().cloned())
-                            .collect(),
+                        meta: plan.ctx.meta.clone(),
+                        guards: info(&plan.guards),
+                        filters: info(&plan.filters),
                         extractors: route.extractors.iter().map(EnhancerRef::info).collect(),
                     });
                 }
             }
         }
+        self.problems.extend(problems);
 
         let prefix = match join_paths(&[prefix]) {
             root if root == "/" => String::new(),
@@ -1077,6 +1082,154 @@ impl Graph {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// The global enhancers, each with the module it is resolved in: the ones registered on
+/// `Hornero` first, then the ones modules declare with `AppGuard<G>` and friends, imported modules
+/// first. Guards and interceptors run in this order.
+pub(crate) struct Globals {
+    pub(crate) guards: Vec<(usize, EnhancerRef)>,
+    pub(crate) interceptors: Vec<(usize, EnhancerRef)>,
+    pub(crate) filters: Vec<(usize, EnhancerRef)>,
+    pub(crate) middlewares: Vec<(usize, EnhancerRef)>,
+    /// Declared with `AppLayer<P>`; `Hornero::layer`'s are not providers.
+    pub(crate) layers: Vec<(usize, EnhancerRef)>,
+}
+
+/// What runs for one route, each enhancer with the module it is resolved in. The route table and
+/// the router both come from it, so they cannot disagree.
+pub(crate) struct RoutePlan {
+    pub(crate) ctx: RouteContext,
+    /// In the order they run: global, controller, handler. Guards that do not apply are left out.
+    pub(crate) guards: Vec<(usize, EnhancerRef)>,
+    /// Outermost first: global, controller, handler.
+    pub(crate) interceptors: Vec<(usize, EnhancerRef)>,
+    /// In the order they are tried, most specific first: handler, controller, global.
+    pub(crate) filters: Vec<(usize, EnhancerRef)>,
+    /// Guards registered for the route that leave it out with [`Guard::applies`](crate::Guard::applies).
+    skipped: Vec<EnhancerRef>,
+}
+
+impl Globals {
+    pub(crate) fn plan(
+        &self,
+        module: usize,
+        prefix: &str,
+        controller: &ControllerEntry,
+        route: &RouteDef,
+    ) -> RoutePlan {
+        let mut meta = controller.meta.clone();
+        meta.extend(&route.meta);
+        let ctx = RouteContext {
+            controller: controller.name.clone(),
+            handler: route.name,
+            method: route.method.clone(),
+            path: join_paths(&[prefix, &controller.prefix, &route.path]),
+            meta,
+        };
+        let local = |refs: &[EnhancerRef]| -> Vec<(usize, EnhancerRef)> {
+            refs.iter()
+                .map(|enhancer| (module, enhancer.clone()))
+                .collect()
+        };
+
+        let (guards, skipped): (Vec<_>, Vec<_>) = self
+            .guards
+            .iter()
+            .cloned()
+            .chain(local(&controller.guards))
+            .chain(local(&route.guards))
+            .partition(|(_, guard)| (guard.applies)(&ctx));
+        RoutePlan {
+            guards,
+            interceptors: [
+                self.interceptors.clone(),
+                local(&controller.interceptors),
+                local(&route.interceptors),
+            ]
+            .concat(),
+            filters: [
+                local(&route.filters),
+                local(&controller.filters),
+                self.filters.clone(),
+            ]
+            .concat(),
+            skipped: skipped.into_iter().map(|(_, guard)| guard).collect(),
+            ctx,
+        }
+    }
+}
+
+impl RoutePlan {
+    /// A problem for each proof the route takes from a guard that does not run before whatever
+    /// takes it: the handler's `Guarded<G>` parameters, and the guards' `requires`.
+    fn missing_proofs(&self, route: &RouteDef) -> Vec<Problem> {
+        let handler = format!("{}::{}", self.ctx.controller, route.name);
+        let runs = |guards: &[(usize, EnhancerRef)], guard: &RequiredGuard| {
+            guards
+                .iter()
+                .any(|(_, g)| g.target_key.type_id() == guard.type_id)
+        };
+        let mut problems = Vec::new();
+        let mut missing = |guard: &RequiredGuard, required_by: String, hint: String| {
+            problems.push(Problem::MissingGuard {
+                handler: handler.clone(),
+                guard: guard.name.clone(),
+                required_by,
+                hint,
+            });
+        };
+        let skipped_hint = |guard: &RequiredGuard| {
+            self.skipped
+                .iter()
+                .any(|g| g.target_key.type_id() == guard.type_id)
+                .then(|| {
+                    format!(
+                        "`{}` is registered for the route, but its `applies` leaves the route out; take the proof only where the guard runs",
+                        guard.name
+                    )
+                })
+        };
+
+        for guard in &route.proofs {
+            if runs(&self.guards, guard) {
+                continue;
+            }
+            let hint = skipped_hint(guard).unwrap_or_else(|| {
+                format!(
+                    "add `#[guards({})]` to the handler or its controller, or register it for every route with `AppGuard<{}>`",
+                    guard.name, guard.name
+                )
+            });
+            missing(
+                guard,
+                format!("its parameter `Guarded<{}>`", guard.name),
+                hint,
+            );
+        }
+        for (index, (_, by)) in self.guards.iter().enumerate() {
+            for guard in (by.requires)() {
+                if runs(&self.guards[..index], &guard) {
+                    continue;
+                }
+                let hint = skipped_hint(&guard).unwrap_or_else(|| {
+                    if runs(&self.guards[index..], &guard) {
+                        format!(
+                            "`{}` runs after `{}`: register it at an outer level (global before controller before handler), or earlier in the same list",
+                            guard.name, by.name
+                        )
+                    } else {
+                        format!(
+                            "register `{}` wherever `{}` runs, before it",
+                            guard.name, by.name
+                        )
+                    }
+                });
+                missing(&guard, format!("the guard `{}`", by.name), hint);
+            }
+        }
+        problems
     }
 }
 

@@ -8,7 +8,7 @@ use super::chain::Endpoint;
 use super::enhancer::EnhancerRef;
 use super::extractor::RouteExtractors;
 use super::filter::ExceptionFilter;
-use super::guard::Guard;
+use super::guard::{Guard, RequiredGuard};
 use super::handler::RouteHandler;
 use super::interceptor::Interceptor;
 use super::route::Metadata;
@@ -75,6 +75,8 @@ pub struct RouteDef {
     pub(crate) filters: Vec<EnhancerRef>,
     /// What the handler's `Extracted` parameters need, declared by its signature.
     pub(crate) extractors: Vec<EnhancerRef>,
+    /// The guards whose proofs the handler's `Guarded` parameters take, declared by its signature.
+    pub(crate) proofs: Vec<RequiredGuard>,
     pub(crate) meta: Metadata,
     /// `None` for methods axum's router cannot match; reported by the bootstrap.
     pub(crate) filter: Option<MethodFilter>,
@@ -190,6 +192,7 @@ impl<C: Send + Sync + 'static> ControllerDef<C> {
             interceptors: Vec::new(),
             filters: Vec::new(),
             extractors: Vec::new(),
+            proofs: Vec::new(),
             meta: Metadata::default(),
             filter,
             build: Box::new(move |controller, extractors| {
